@@ -79,7 +79,7 @@ pub fn help_row(keyword: &str, name: &str, desc: &str, tag: &'static str) -> Ent
 }
 
 /// `[prefix]`の設定名と, キーワードの行・モードボタンで使う名前とアイコン
-pub(crate) struct Keyword {
+pub struct Keyword {
     pub key: &'static str,
     pub mode: Mode,
     pub prefix: fn(&Prefix) -> &str,

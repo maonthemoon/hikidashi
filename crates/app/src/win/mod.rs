@@ -13,6 +13,7 @@ mod icons;
 mod i18n;
 mod indexer;
 mod mode_ring;
+mod mode_slots;
 mod net;
 mod outlook;
 mod paint;

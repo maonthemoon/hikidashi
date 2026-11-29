@@ -129,6 +129,11 @@ const PAIRS: &[(&str, &str)] = &[
     ("Open in terminal", "ターミナルで開く"),
     // キーワード
     ("Type a keyword and a space to search only that kind. Leave it empty to turn it off.", "キーワードと空白に続けて打つと, その種類だけを検索します. 空にすると使いません."),
+    ("Mode buttons", "モードのボタン"),
+    ("Shown from the top when you click the mode label. Up to 5.", "入力欄の左の印をクリックすると, 上から順に並びます. 5個まで."),
+    ("Add a mode", "モードを足す"),
+    ("No keyword", "キーワードなし"),
+    ("Files and folders", "ファイルとフォルダー"),
     // 検索
     ("Show recent items", "最近使ったものを表示"),
     ("When the box is empty", "入力欄が空のときに出します"),

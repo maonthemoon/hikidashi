@@ -18,6 +18,10 @@ fn keyword(name: &str) -> Option<&'static Keyword> {
     KEYWORDS.iter().find(|entry| entry.key == name)
 }
 
+pub fn mode_keywords() -> &'static [Keyword] {
+    &KEYWORDS
+}
+
 pub(crate) fn validate_buttons(names: &[String]) -> Result<(), String> {
     if names.len() > MAX_MODE_BUTTONS {
         return Err(format!("config.toml: mode_buttons can have up to {MAX_MODE_BUTTONS} modes"));
@@ -284,6 +288,66 @@ pub fn move_mode(names: &mut [String], from: usize, to: usize) -> bool {
     true
 }
 
+/// 一覧の高さを5行に分け, 各行の上端と一覧の下端を求める.
+pub fn slot_boundary(height: i32, row: usize) -> i32 {
+    (i64::from(height) * row as i64 / MAX_MODE_BUTTONS as i64) as i32
+}
+
+/// 一覧の左上からの座標(px).
+pub fn slot_at(x: i32, y: i32, width: i32, height: i32) -> Option<usize> {
+    if x < 0 || x >= width || y < 0 || y >= height {
+        return None;
+    }
+    (0..MAX_MODE_BUTTONS).find(|&row| y < slot_boundary(height, row + 1))
+}
+
+pub fn slot_remove_hit(x: i32, y: i32, width: i32, height: i32, remove_width: i32, count: usize) -> bool {
+    x >= width - remove_width && slot_at(x, y, width, height).is_some_and(|row| row < count)
+}
+
+pub fn slot_drag_started(start: (i32, i32), point: (i32, i32), threshold: (u32, u32)) -> bool {
+    start.0.abs_diff(point.0) >= threshold.0 || start.1.abs_diff(point.1) >= threshold.1
+}
+
+/// 各枠の中心を境に, その枠の前か後ろに入れる. 空の枠はどれも末尾を指す.
+pub fn slot_drop_index(y: i32, height: i32, count: usize) -> usize {
+    (0..count).find(|&row| {
+        let top = slot_boundary(height, row);
+        let bottom = slot_boundary(height, row + 1);
+        y < bottom - (bottom - top) / 2
+    }).unwrap_or(count)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotChoice {
+    Available,
+    Current,
+    Used,
+}
+
+pub fn slot_choices(names: &[String], slot: usize) -> [SlotChoice; KEYWORDS.len()] {
+    std::array::from_fn(|i| {
+        match names.iter().position(|name| name == KEYWORDS[i].key) {
+            Some(at) if at == slot => SlotChoice::Current,
+            Some(_) => SlotChoice::Used,
+            None => SlotChoice::Available,
+        }
+    })
+}
+
+pub fn slot_initial_choice(choices: &[SlotChoice]) -> Option<usize> {
+    choices.iter().position(|choice| *choice == SlotChoice::Current)
+        .or_else(|| choices.iter().position(|choice| *choice == SlotChoice::Available))
+}
+
+/// 既にほかの枠で使っている項目を飛ばし, 端まで来たら反対の端から探す.
+pub fn slot_next_choice(choices: &[SlotChoice], selected: usize, direction: i32) -> usize {
+    (1..choices.len())
+        .map(|step| (selected as i32 + step as i32 * direction).rem_euclid(choices.len() as i32) as usize)
+        .find(|&i| choices[i] != SlotChoice::Used)
+        .unwrap_or(selected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +566,105 @@ mod tests {
         assert!(!move_mode(&mut names, 0, 5));
         assert!(move_mode(&mut names, 0, 4));
         assert_eq!(names, ["box", "calc", "kill", "file"]);
+    }
+
+    #[test]
+    fn slot_hit_testing_covers_all_rows_and_the_remove_area() {
+        for row_height in [36, 54] {
+            let height = row_height * 5;
+            assert_eq!(slot_at(0, 0, 200, height), Some(0));
+            assert_eq!(slot_at(199, row_height * 2, 200, height), Some(2));
+            assert_eq!(slot_at(0, height - 1, 200, height), Some(4));
+            assert_eq!(slot_at(0, height, 200, height), None);
+            assert_eq!(slot_at(-1, 0, 200, height), None);
+            assert_eq!(slot_at(0, -1, 200, height), None);
+            assert_eq!(slot_at(200, 0, 200, height), None);
+            assert!(slot_remove_hit(168, row_height, 200, height, 32, 2));
+            assert!(!slot_remove_hit(167, row_height, 200, height, 32, 2));
+            assert!(!slot_remove_hit(199, row_height * 2, 200, height, 32, 2));
+        }
+    }
+
+    #[test]
+    fn slot_hit_testing_covers_rows_when_dpi_rounds_the_total_height() {
+        let height = 198; // 106dpiでの一覧の高さ.
+        let bounds = [0, 39, 79, 118, 158, height];
+        for (row, edges) in bounds.windows(2).enumerate() {
+            assert_eq!(slot_boundary(height, row), edges[0]);
+            assert_eq!(slot_at(0, edges[0], 200, height), Some(row));
+            assert_eq!(slot_at(0, edges[1] - 1, 200, height), Some(row));
+        }
+        assert_eq!(slot_boundary(height, MAX_MODE_BUTTONS), height);
+        assert!(slot_remove_hit(199, 197, 200, height, 32, 5));
+        assert_eq!(slot_at(0, height, 200, height), None);
+        assert_eq!(slot_drop_index(177, height, 5), 4);
+        assert_eq!(slot_drop_index(178, height, 5), 5);
+    }
+
+    #[test]
+    fn slot_drag_uses_the_threshold_of_each_axis() {
+        let start = (10, 20);
+        assert!(!slot_drag_started(start, (8, 22), (4, 4)));
+        assert!(slot_drag_started(start, (14, 20), (4, 4)));
+        assert!(slot_drag_started(start, (10, 16), (4, 4)));
+        assert!(!slot_drag_started(start, (15, 23), (6, 4)));
+        assert!(slot_drag_started(start, (16, 23), (6, 4)));
+        assert!(slot_drag_started(start, (15, 24), (6, 4)));
+    }
+
+    #[test]
+    fn slot_drop_inserts_at_row_midpoints() {
+        assert_eq!(slot_drop_index(-10, 180, 5), 0);
+        assert_eq!(slot_drop_index(17, 180, 5), 0);
+        assert_eq!(slot_drop_index(18, 180, 5), 1);
+        assert_eq!(slot_drop_index(53, 180, 5), 1);
+        assert_eq!(slot_drop_index(54, 180, 5), 2);
+        assert_eq!(slot_drop_index(162, 180, 5), 5);
+        assert_eq!(slot_drop_index(162, 180, 2), 2);
+        assert_eq!(slot_drop_index(20, 205, 5), 0);
+        assert_eq!(slot_drop_index(21, 205, 5), 1);
+    }
+
+    #[test]
+    fn slot_menu_starts_on_current_or_first_available_and_skips_other_slots() {
+        let names = ["file", "box", "calc", "chatgpt", "calendar"].map(String::from);
+        let choices = slot_choices(&names, 2);
+        let calc = slot_initial_choice(&choices).unwrap();
+        assert_eq!(KEYWORDS[calc].key, "calc");
+        assert_eq!(choices[calc], SlotChoice::Current);
+        assert_eq!(choices[5], SlotChoice::Used);
+        assert_eq!(KEYWORDS[slot_next_choice(&choices, calc, -1)].key, "clipboard");
+        assert_eq!(KEYWORDS[slot_next_choice(&choices, calc, 1)].key, "snapshot");
+
+        let choices = slot_choices(&names[..4], 4);
+        let first = slot_initial_choice(&choices).unwrap();
+        assert_eq!(KEYWORDS[first].key, "app");
+        assert_eq!(KEYWORDS[slot_next_choice(&choices, first, 1)].key, "bookmark");
+        assert_eq!(KEYWORDS[slot_next_choice(&choices, first, -1)].key, "calendar");
+    }
+
+    #[test]
+    fn slot_edits_round_trip_to_config_and_preserve_launcher_order() {
+        let mut cfg = Config::default();
+        let names = &mut cfg.ui.mode_buttons;
+        let choices = slot_choices(names, 2);
+        let clipboard = slot_next_choice(&choices, slot_initial_choice(&choices).unwrap(), -1);
+        assert!(replace_mode(names, 2, KEYWORDS[clipboard].key));
+        assert_eq!(names, &["file", "box", "clipboard", "chatgpt", "calendar"]);
+
+        let to = slot_drop_index(10, 180, names.len());
+        assert!(move_mode(names, 4, to));
+        assert_eq!(names, &["calendar", "file", "box", "clipboard", "chatgpt"]);
+        assert!(remove_mode(names, slot_at(190, 54, 200, 180).unwrap()));
+        assert_eq!(names, &["calendar", "box", "clipboard", "chatgpt"]);
+
+        let choices = slot_choices(names, 4);
+        let apps = slot_initial_choice(&choices).unwrap();
+        assert!(add_mode(names, KEYWORDS[apps].key));
+        let saved = crate::config::to_toml(&cfg);
+        assert!(saved.contains("mode_buttons = ['calendar', 'box', 'clipboard', 'chatgpt', 'app']"));
+        let read = Config::parse(&saved).unwrap();
+        let names: Vec<_> = ring_items(&read, false).iter().map(|item| item.name).collect();
+        assert_eq!(names, ["All", "Calendar", "Clipboard history", "ChatGPT", "Apps", "More"]);
     }
 }
