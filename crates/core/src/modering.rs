@@ -1,0 +1,388 @@
+//! モードボタンの並び, 配置, 開く動きと, 設定の登録順(K84, K88).
+
+use crate::config::Config;
+use crate::help::{Keyword, KEYWORDS};
+use crate::router::{Icon, Mode, Sym};
+
+pub const MAX_MODE_BUTTONS: usize = 5;
+pub const BUTTON_DIAMETER: f32 = 40.0;
+pub const LABEL_HEIGHT: f32 = 18.0;
+pub const LABEL_PADDING: f32 = 5.0;
+pub const LABEL_GAP: f32 = 6.0;
+const BUTTON_SPACING: f32 = 48.0;
+const ARC_RADIUS: f32 = 300.0;
+const ARC_OFFSET: f32 = 100.0;
+const INSIDE_GAP: f32 = 8.0;
+
+fn keyword(name: &str) -> Option<&'static Keyword> {
+    KEYWORDS.iter().find(|entry| entry.key == name)
+}
+
+pub(crate) fn validate_buttons(names: &[String]) -> Result<(), String> {
+    if names.len() > MAX_MODE_BUTTONS {
+        return Err(format!("config.toml: mode_buttons can have up to {MAX_MODE_BUTTONS} modes"));
+    }
+    for (i, name) in names.iter().enumerate() {
+        if keyword(name).is_none() {
+            let keys = KEYWORDS[..KEYWORDS.len() - 1].iter().map(|entry| entry.key).collect::<Vec<_>>().join(", ");
+            let last = KEYWORDS[KEYWORDS.len() - 1].key;
+            return Err(format!("config.toml: mode_buttons has an unknown mode {name:?}. Use {keys} or {last}"));
+        }
+        if names[..i].contains(name) {
+            return Err(format!("config.toml: mode_buttons has {name:?} twice"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingKind {
+    All,
+    Mode(Mode),
+    More,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingItem {
+    pub kind: RingKind,
+    pub name: &'static str,
+    pub icon: Icon,
+}
+
+/// キーワードを使える登録だけを, 登録順のままAllとMoreの間に挟む.
+pub fn ring_items(cfg: &Config, box_found: bool) -> Vec<RingItem> {
+    let mut items = vec![RingItem { kind: RingKind::All, name: "All", icon: Icon::Symbol(Sym::Search) }];
+    for entry in cfg.ui.mode_buttons.iter().filter_map(|name| keyword(name)) {
+        if (entry.mode == Mode::Box && !box_found) || (entry.prefix)(&cfg.prefix).is_empty() {
+            continue;
+        }
+        items.push(RingItem { kind: RingKind::Mode(entry.mode), name: entry.name, icon: entry.icon.clone() });
+    }
+    items.push(RingItem { kind: RingKind::More, name: "More", icon: Icon::Symbol(Sym::Help) });
+    items
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Arc,
+    Inside,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub placement: Placement,
+    /// 上から順に並べたボタンの中心(画面の座標).
+    pub centers: Vec<Point>,
+    /// すべてのボタンで名前の札を置く側.
+    pub label_side: LabelSide,
+}
+
+/// 名前の幅をボタン1個につき1つ渡す. 幅と入力欄の高さは拡大後のpx.
+pub fn layout(mark: Rect, name_widths: &[f32], scale: f32, work_area: Rect, window: Rect, input_height: f32) -> Layout {
+    let mid = (name_widths.len() as f32 - 1.0) / 2.0;
+    let mark_x = (mark.left + mark.right) / 2.0;
+    let mark_y = (mark.top + mark.bottom) / 2.0;
+    let radius = ARC_RADIUS * scale;
+    let spacing = BUTTON_SPACING * scale;
+    let half_button = BUTTON_DIAMETER * scale / 2.0;
+    let mut centers: Vec<Point> = (0..name_widths.len())
+        .map(|i| {
+            let offset = (spacing / radius) * (mid - i as f32);
+            // 角度πからの差で計算すると, 真ん中のボタンは印と同じ高さになる.
+            Point {
+                x: mark_x - ARC_OFFSET * scale + radius * (1.0 - offset.cos()),
+                y: mark_y - radius * offset.sin(),
+            }
+        })
+        .collect();
+
+    let inside = centers.iter().zip(name_widths).any(|(center, width)| {
+        let label_left = center.x - half_button - (LABEL_GAP + 2.0 * LABEL_PADDING) * scale - width;
+        label_left < work_area.left
+    });
+    if inside {
+        let input_bottom = window.top + input_height;
+        let first_top = input_bottom + INSIDE_GAP * scale;
+        let last_bottom = first_top + (name_widths.len() - 1) as f32 * spacing + 2.0 * half_button;
+        let first_top = (first_top + (work_area.bottom - last_bottom).min(0.0)).max(input_bottom);
+        for (i, center) in centers.iter_mut().enumerate() {
+            *center = Point { x: mark.left + half_button, y: first_top + half_button + i as f32 * spacing };
+        }
+        return Layout { placement: Placement::Inside, centers, label_side: LabelSide::Right };
+    }
+
+    // 名前の札は中心の高さに置く. ボタンより低いので, 上下の端はボタンで決まる.
+    if let (Some(first), Some(last)) = (centers.first(), centers.last()) {
+        let top_shift = work_area.top - (first.y - half_button);
+        let bottom_shift = work_area.bottom - (last.y + half_button);
+        let shift = top_shift.max(bottom_shift.min(0.0));
+        for center in &mut centers {
+            center.y += shift;
+        }
+    }
+    Layout { placement: Placement::Arc, centers, label_side: LabelSide::Left }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pop {
+    /// 印の中心からボタンの中心まで進む割合. 行き過ぎる間は1より大きい.
+    pub travel: f32,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+/// 開き始めからの秒数を0.2秒で割った値を渡す. 各ボタンは20msずつ遅れて始まる.
+pub fn pop(progress: f32, i: usize) -> Pop {
+    let progress = (progress - i as f32 * (20.0 / 200.0)).clamp(0.0, 1.0);
+    let travel = if progress <= 0.0 || progress >= 1.0 {
+        progress
+    } else {
+        // cubic-bezier(.2,.8,.3,1.15)のxがprogressになるtを探し, 同じtでyを求める.
+        let curve = |t: f32, a, b| {
+            let u = 1.0 - t;
+            3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+        };
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..16 {
+            let t = (low + high) / 2.0;
+            if curve(t, 0.2, 0.3) < progress {
+                low = t;
+            } else {
+                high = t;
+            }
+        }
+        curve((low + high) / 2.0, 0.8, 1.15)
+    };
+    Pop { travel, scale: 0.25 + 0.75 * travel, opacity: travel.clamp(0.0, 1.0) }
+}
+
+/// 空いた枠があり, まだ登録していないモードなら末尾に足す.
+pub fn add_mode(names: &mut Vec<String>, name: &str) -> bool {
+    if names.len() >= MAX_MODE_BUTTONS || keyword(name).is_none() || names.iter().any(|other| other == name) {
+        return false;
+    }
+    names.push(name.to_string());
+    true
+}
+
+/// 指定した枠を, ほかの枠にないモードに変える.
+pub fn replace_mode(names: &mut [String], index: usize, name: &str) -> bool {
+    if index >= names.len() || keyword(name).is_none() || names.iter().any(|other| other == name) {
+        return false;
+    }
+    names[index] = name.to_string();
+    true
+}
+
+pub fn remove_mode(names: &mut Vec<String>, index: usize) -> bool {
+    if index >= names.len() {
+        return false;
+    }
+    names.remove(index);
+    true
+}
+
+/// 移動前のto番目の直前に入れる. toが枠の数と同じなら末尾に移す.
+pub fn move_mode(names: &mut [String], from: usize, to: usize) -> bool {
+    if from >= names.len() || to > names.len() {
+        return false;
+    }
+    if to < from {
+        names[to..=from].rotate_right(1);
+    } else if to > from + 1 {
+        names[from..to].rotate_left(1);
+    } else {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Catalog;
+
+    fn kinds(cfg: &Config, box_found: bool) -> Vec<RingKind> {
+        ring_items(cfg, box_found).into_iter().map(|item| item.kind).collect()
+    }
+
+    #[test]
+    fn ring_items_follow_the_registration_order() {
+        let cfg = Config::parse("[ui]\nmode_buttons = ['calc', 'file', 'box', 'kill']\n").unwrap();
+        assert_eq!(kinds(&cfg, true), [
+            RingKind::All, RingKind::Mode(Mode::Calc), RingKind::Mode(Mode::File),
+            RingKind::Mode(Mode::Box), RingKind::Mode(Mode::Kill), RingKind::More,
+        ]);
+    }
+
+    #[test]
+    fn ring_items_skip_disabled_keywords_and_missing_box() {
+        let mut cfg = Config::parse("[prefix]\nfile = ''\n[ui]\nmode_buttons = ['box', 'file', 'calc']\n").unwrap();
+        assert_eq!(kinds(&cfg, true), [RingKind::All, RingKind::Mode(Mode::Box), RingKind::Mode(Mode::Calc), RingKind::More]);
+        assert_eq!(kinds(&cfg, false), [RingKind::All, RingKind::Mode(Mode::Calc), RingKind::More]);
+        cfg.ui.mode_buttons.clear();
+        assert_eq!(kinds(&cfg, true), [RingKind::All, RingKind::More]);
+    }
+
+    #[test]
+    fn ring_names_and_icons_match_the_help_rows() {
+        let mut cfg = Config::default();
+        let help = crate::help::rows(&cfg, &Catalog::new(vec![]), vec![], "");
+        for keyword in &KEYWORDS {
+            cfg.ui.mode_buttons = vec![keyword.key.to_string()];
+            let items = ring_items(&cfg, true);
+            assert_eq!(items[0].icon, Icon::Symbol(Sym::Search));
+            assert_eq!(items[2].icon, Icon::Symbol(Sym::Help));
+            let prefix = format!("{} ", (keyword.prefix)(&cfg.prefix));
+            let row = help.iter().find(|row| row.tag == "keyword" && row.action == crate::router::Action::Fill(prefix.clone())).unwrap();
+            assert_eq!(items[1].name, row.name);
+            assert_eq!(items[1].icon, row.icon);
+        }
+    }
+
+    const WORK_AREA: Rect = Rect { left: 0.0, top: 0.0, right: 1366.0, bottom: 768.0 };
+    const WINDOW: Rect = Rect { left: 480.0, top: 334.0, right: 1100.0, bottom: 725.0 };
+    const MARK: Rect = Rect { left: 486.0, top: 344.0, right: 514.0, bottom: 376.0 };
+
+    fn near(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn arc_coordinates_scale_with_dpi() {
+        for scale in [1.0, 1.5] {
+            let layout = layout(MARK, &[60.0 * scale; 7], scale, WORK_AREA, WINDOW, 52.0 * scale);
+            assert_eq!(layout.placement, Placement::Arc);
+            assert_eq!(layout.label_side, LabelSide::Left);
+            assert_eq!(layout.centers[3], Point { x: 500.0 - 100.0 * scale, y: 360.0 });
+            for (i, point) in layout.centers.iter().enumerate() {
+                let angle = std::f32::consts::PI + 0.16 * (3.0 - i as f32);
+                near(point.x, 500.0 + (200.0 + 300.0 * angle.cos()) * scale);
+                near(point.y, 360.0 + 300.0 * angle.sin() * scale);
+            }
+            assert_eq!((layout.centers[3].y - layout.centers[2].y).round(), 48.0 * scale);
+        }
+    }
+
+    #[test]
+    fn arc_shifts_as_a_whole_at_the_top_and_bottom() {
+        let widths = [60.0; 7];
+        let normal = layout(MARK, &widths, 1.0, WORK_AREA, WINDOW, 52.0);
+        for (work_area, index, edge) in [
+            (Rect { top: 300.0, ..WORK_AREA }, 0, 320.0),
+            (Rect { bottom: 450.0, ..WORK_AREA }, 6, 430.0),
+        ] {
+            let shifted = layout(MARK, &widths, 1.0, work_area, WINDOW, 52.0);
+            assert_eq!(shifted.placement, Placement::Arc);
+            near(shifted.centers[index].y, edge);
+            let shift = edge - normal.centers[index].y;
+            for (a, b) in normal.centers.iter().zip(&shifted.centers) {
+                near(b.x, a.x);
+                near(b.y, a.y + shift);
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_past_the_left_edge_places_the_buttons_inside() {
+        let mark = Rect { left: 286.0, right: 314.0, ..MARK };
+        let window = Rect { left: 280.0, ..WINDOW };
+        let labels = [135.0; 3];
+        assert_eq!(layout(mark, &labels, 1.0, WORK_AREA, window, 52.0).placement, Placement::Arc);
+        let inside = layout(mark, &labels, 1.5, WORK_AREA, window, 78.0);
+        assert_eq!(inside.placement, Placement::Inside);
+        assert_eq!(inside.label_side, LabelSide::Right);
+        assert_eq!(inside.centers, [
+            Point { x: 316.0, y: 454.0 }, Point { x: 316.0, y: 526.0 }, Point { x: 316.0, y: 598.0 },
+        ]);
+    }
+
+    #[test]
+    fn inside_shifts_up_only_as_far_as_the_input_bottom() {
+        let mark = Rect { left: 6.0, right: 34.0, ..MARK };
+        let window = Rect { left: 0.0, ..WINDOW };
+        for (bottom, first_center) in [(525.0, 409.0), (506.0, 406.0)] {
+            let work_area = Rect { bottom, ..WORK_AREA };
+            let inside = layout(mark, &[0.0; 3], 1.0, work_area, window, 52.0);
+            assert_eq!(inside.placement, Placement::Inside);
+            assert_eq!(inside.centers[0], Point { x: 26.0, y: first_center });
+        }
+    }
+
+    #[test]
+    fn pop_staggers_and_overshoots_before_settling() {
+        let start = Pop { travel: 0.0, scale: 0.25, opacity: 0.0 };
+        assert_eq!(pop(0.0, 0), start);
+        assert_eq!(pop(0.1, 1), start);
+        let first = pop(0.2, 0);
+        let second = pop(0.2, 1);
+        assert!(first.travel > second.travel && second.travel > 0.0);
+        assert!(first.scale > second.scale && second.scale > 0.25);
+        assert!(first.opacity > second.opacity && second.opacity > 0.0);
+        assert!(pop(0.8, 0).travel > 1.0);
+        assert_eq!(pop(0.8, 0).opacity, 1.0);
+        assert_eq!(pop(1.2, 1), Pop { travel: 1.0, scale: 1.0, opacity: 1.0 });
+    }
+
+    #[test]
+    fn add_appends_only_a_known_mode_when_there_is_space() {
+        let mut names = ["file", "box", "calc", "chatgpt"].map(String::from).to_vec();
+        assert!(!add_mode(&mut names, "file"));
+        assert!(!add_mode(&mut names, "foo"));
+        assert!(add_mode(&mut names, "calendar"));
+        assert!(!add_mode(&mut names, "wsl"));
+        assert_eq!(names, ["file", "box", "calc", "chatgpt", "calendar"]);
+    }
+
+    #[test]
+    fn replace_keeps_the_slot_and_rejects_duplicates() {
+        let mut names = ["file", "box", "calc"].map(String::from);
+        assert!(!replace_mode(&mut names, 1, "file"));
+        assert!(!replace_mode(&mut names, 1, "foo"));
+        assert!(!replace_mode(&mut names, 3, "kill"));
+        assert!(replace_mode(&mut names, 1, "kill"));
+        assert_eq!(names, ["file", "kill", "calc"]);
+    }
+
+    #[test]
+    fn remove_closes_the_gap() {
+        let mut names = ["file", "box", "calc"].map(String::from).to_vec();
+        assert!(!remove_mode(&mut names, 3));
+        assert!(remove_mode(&mut names, 1));
+        assert_eq!(names, ["file", "calc"]);
+    }
+
+    #[test]
+    fn move_inserts_before_the_original_target() {
+        let mut names = ["file", "box", "calc", "kill"].map(String::from);
+        assert!(move_mode(&mut names, 0, 3));
+        assert_eq!(names, ["box", "calc", "file", "kill"]);
+        assert!(move_mode(&mut names, 2, 0));
+        assert_eq!(names, ["file", "box", "calc", "kill"]);
+        assert!(!move_mode(&mut names, 0, 0));
+        assert!(!move_mode(&mut names, 0, 1));
+        assert!(!move_mode(&mut names, 0, 5));
+        assert!(move_mode(&mut names, 0, 4));
+        assert_eq!(names, ["box", "calc", "kill", "file"]);
+    }
+}

@@ -123,11 +123,17 @@ pub struct Ui {
     pub language: String,
     /// ランチャーの窓と書く窓の色(K39): `auto`(Windowsのアプリのモード), `light`, `dark`
     pub theme: String,
+    /// モードボタンに出すモードを, 上から順に並べる(K84)
+    pub mode_buttons: Vec<String>,
 }
 
 impl Default for Ui {
     fn default() -> Self {
-        Ui { language: "auto".into(), theme: "auto".into() }
+        Ui {
+            language: "auto".into(),
+            theme: "auto".into(),
+            mode_buttons: ["file", "box", "calc", "chatgpt", "calendar"].map(String::from).into(),
+        }
     }
 }
 
@@ -540,6 +546,7 @@ impl Config {
                 None => format!("config.toml: {msg}"),
             })
         })?;
+        crate::modering::validate_buttons(&c.ui.mode_buttons).map_err(ConfigError)?;
         c.migrate();
         Ok(c)
     }
@@ -585,22 +592,11 @@ impl Config {
 
     /// 接頭辞とその種類. 長いものから試す
     pub fn prefixes(&self) -> Vec<(String, crate::router::Mode)> {
-        use crate::router::Mode;
-        let mut v = vec![
-            (self.prefix.app.clone(), Mode::App),
-            (self.prefix.file.clone(), Mode::File),
-            (self.prefix.bookmark.clone(), Mode::Bookmark),
-            (self.prefix.kill.clone(), Mode::Kill),
-            (self.prefix.wsl.clone(), Mode::Wsl),
-            (self.prefix.boxdrive.clone(), Mode::Box),
-            (self.prefix.google.clone(), Mode::Google),
-            (self.prefix.chatgpt.clone(), Mode::ChatGpt),
-            (self.prefix.clipboard.clone(), Mode::Clipboard),
-            (self.prefix.calc.clone(), Mode::Calc),
-            (self.prefix.snapshot.clone(), Mode::Snapshot),
-            (self.prefix.calendar.clone(), Mode::Calendar),
-        ];
-        v.retain(|(p, _)| !p.is_empty());
+        let mut v: Vec<_> = crate::help::KEYWORDS.iter()
+            .map(|entry| ((entry.prefix)(&self.prefix), entry.mode))
+            .filter(|(p, _)| !p.is_empty())
+            .map(|(p, mode)| (p.to_string(), mode))
+            .collect();
         v.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
         v
     }
@@ -804,6 +800,8 @@ pub fn to_toml(c: &Config) -> String {
     line(&format!("language = {}", q(&c.ui.language)));
     line("# Colors of the launcher window: \"auto\" (follows the app mode of Windows), \"light\" or \"dark\".");
     line(&format!("theme = {}", q(&c.ui.theme)));
+    line("# Modes shown as buttons when you click the mode label, from the top (up to 5). Names are the ones in [prefix].");
+    line(&format!("mode_buttons = {}", list(&c.ui.mode_buttons)));
     line("");
     line("# recent: show recently opened items when the box is empty. clipboard_history: remember what you copy (type \"cb \" to see it).");
     line("[search]");
@@ -881,6 +879,7 @@ impl Config {
         if !["auto", "light", "dark"].contains(&self.ui.theme.as_str()) {
             return Err("Theme must be auto, light or dark.".into());
         }
+        crate::modering::validate_buttons(&self.ui.mode_buttons)?;
         if !["default", "chrome", "edge"].contains(&self.browser.browser.as_str()) {
             return Err("Browser must be default, chrome or edge.".into());
         }
@@ -1082,6 +1081,40 @@ mod tests {
         let mut c = Config::default();
         c.ui.theme = "dark".into();
         assert_eq!(Config::parse(&to_toml(&c)).unwrap().ui.theme, "dark");
+    }
+
+    #[test]
+    fn mode_buttons_default_to_five_when_omitted() {
+        let c = Config::parse("[ui]\ntheme = 'dark'\n").unwrap();
+        assert_eq!(c.ui.mode_buttons, ["file", "box", "calc", "chatgpt", "calendar"]);
+    }
+
+    #[test]
+    fn mode_buttons_round_trip_including_empty() {
+        for buttons in ["['file', 'box', 'calc', 'chatgpt', 'calendar']", "['calc', 'kill']", "[]"] {
+            let c = Config::parse(&format!("[ui]\nmode_buttons = {buttons}\n")).unwrap();
+            let written = to_toml(&c);
+            assert!(written.contains(&format!(
+                "theme = 'auto'\n# Modes shown as buttons when you click the mode label, from the top (up to 5). Names are the ones in [prefix].\nmode_buttons = {buttons}\n"
+            )));
+            assert_eq!(Config::parse(&written).unwrap(), c);
+            assert_eq!(c.ui.mode_buttons.is_empty(), buttons == "[]");
+        }
+    }
+
+    #[test]
+    fn mode_buttons_errors_match_in_file_and_settings() {
+        let cases: [(&[&str], &str); 3] = [
+            (&["app", "file", "bookmark", "kill", "wsl", "box"], "config.toml: mode_buttons can have up to 5 modes"),
+            (&["foo"], "config.toml: mode_buttons has an unknown mode \"foo\". Use app, file, bookmark, kill, wsl, box, google, chatgpt, clipboard, calc, snapshot or calendar"),
+            (&["file", "file"], "config.toml: mode_buttons has \"file\" twice"),
+        ];
+        for (buttons, message) in cases {
+            let mut c = Config::default();
+            c.ui.mode_buttons = buttons.iter().map(|name| (*name).to_string()).collect();
+            assert_eq!(Config::parse(&to_toml(&c)).unwrap_err().0, message);
+            assert_eq!(c.validate().unwrap_err(), message);
+        }
     }
 
     #[test]

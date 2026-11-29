@@ -966,6 +966,7 @@ impl App {
 
     fn reload_config(&mut self) {
         let (cfg, err) = storage::load_config();
+        log_config(&cfg, err.as_ref());
         self.sync_theme();
         let files_changed = cfg.files != self.config.files || cfg.wsl != self.config.wsl || cfg.apps != self.config.apps;
         self.config_error = err.map(|e| e.0);
@@ -3938,6 +3939,16 @@ fn send_query(text: &str) -> bool {
     }
 }
 
+fn log_config(cfg: &Config, err: Option<&config::ConfigError>) {
+    if let Some(err) = err {
+        storage::log(&format!("config error: {}", err.0));
+    } else if cfg.ui.mode_buttons.is_empty() {
+        storage::log("config: mode buttons (none)");
+    } else {
+        storage::log(&format!("config: mode buttons {}", cfg.ui.mode_buttons.join(", ")));
+    }
+}
+
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
         storage::log(&format!("panic: {info}"));
@@ -4018,6 +4029,7 @@ pub fn run() {
     unsafe { RegisterClassExW(&wc) };
     // テーマを決めてから窓と書く窓を作る(後で読むと, 書く窓の地がライトのままになる. K50)
     let (config, err) = storage::load_config();
+    log_config(&config, err.as_ref());
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,

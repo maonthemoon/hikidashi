@@ -171,6 +171,7 @@ pub enum Sym {
     Display,
     Reload,
     Search,
+    Help,
     Keyboard,
     Command,
     Extension,
