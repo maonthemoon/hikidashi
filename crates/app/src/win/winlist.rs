@@ -2,16 +2,19 @@
 
 use super::util::{from_wide, WStr};
 use hikidashi_core::catalog::{Item, Kind};
-use hikidashi_core::kill::{self, Proc, WinInfo};
+use hikidashi_core::kill::{self, ExplorerFolder, Proc, WinInfo, EXPLORER_EXE};
 use std::collections::HashMap;
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoExW, GetFileVersionInfoSizeExW, VerQueryValueW, FILE_VER_GET_LOCALISED};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
+    GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 /// 開いている窓
@@ -54,22 +57,22 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if ex & WS_EX_TOOLWINDOW.0 != 0 || (!owner.is_invalid() && ex & WS_EX_APPWINDOW.0 == 0) {
         return true.into();
     }
-    // 別の仮想デスクトップの窓や, 隠れたストアアプリの窓を除く
-    let mut cloaked = 0u32;
-    if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+    if is_cloaked(hwnd) {
         return true.into();
     }
-    let len = GetWindowTextLengthW(hwnd);
-    if len == 0 {
-        return true.into();
-    }
-    let mut buf = vec![0u16; len as usize + 1];
-    GetWindowTextW(hwnd, &mut buf);
-    let title = from_wide(&buf);
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let Some(title) = window_title(hwnd) else { return true.into() };
+    let pid = window_pid(hwnd).unwrap_or_default();
     st.out.push(Win { hwnd: hwnd.0 as isize, title, pid, exe: String::new() });
     true.into()
+}
+
+// 別の仮想デスクトップの窓や, 隠れたストアアプリの窓を調べる.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let result = unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
+    };
+    result.is_ok() && cloaked != 0
 }
 
 /// 開いている窓の一覧(Alt+Tabに出るもの). `own`は自分の窓(除く)
@@ -101,29 +104,120 @@ pub fn window_items(wins: &[Win]) -> Vec<Item> {
         .collect()
 }
 
+fn window_title(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        GetWindowTextW(hwnd, &mut buf);
+        Some(from_wide(&buf))
+    }
+}
+
+pub fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+pub fn explorer_taskbar() -> Option<HWND> {
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok() }
+}
+
+pub fn explorer_path() -> Option<String> {
+    let mut buf = [0; MAX_PATH as usize];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(std::path::Path::new(&from_wide(&buf[..len])).join(EXPLORER_EXE).to_string_lossy().into_owned())
+}
+
+struct ExplorerEnum<'a> {
+    pids: &'a [u32],
+    folders: Vec<(HWND, u32)>,
+}
+
+unsafe extern "system" fn enum_explorer_folder(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) {
+        let mut class = [0; 32];
+        if GetClassNameW(hwnd, &mut class) > 0 && matches!(from_wide(&class).as_str(), "CabinetWClass" | "ExploreWClass") {
+            let st = &mut *(lparam.0 as *mut ExplorerEnum<'_>);
+            if let Some(pid) = window_pid(hwnd).filter(|pid| st.pids.contains(pid)) {
+                st.folders.push((hwnd, pid));
+            }
+        }
+    }
+    true.into()
+}
+
+pub fn explorer_folder_windows(pids: &[u32]) -> Vec<(HWND, u32)> {
+    let mut st = ExplorerEnum { pids, folders: Vec::new() };
+    if !pids.is_empty() {
+        unsafe { let _ = EnumWindows(Some(enum_explorer_folder), LPARAM(&mut st as *mut _ as isize)); }
+    }
+    st.folders
+}
+
+fn process_entries() -> windows::core::Result<Vec<(u32, String)>> {
+    let mut entries = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let first = Process32FirstW(snap, &mut pe);
+        if first.is_ok() {
+            loop {
+                entries.push((pe.th32ProcessID, from_wide(&pe.szExeFile)));
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        first?;
+    }
+    Ok(entries)
+}
+
+fn process_session(pid: u32) -> windows::core::Result<u32> {
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(pid, &mut session)? };
+    Ok(session)
+}
+
+fn explorer_pids(entries: &[(u32, String)]) -> windows::core::Result<Vec<u32>> {
+    let own_session = process_session(std::process::id())?;
+    Ok(kill::explorer_pids_in_session(entries, own_session, |pid| process_session(pid).ok()))
+}
+
+pub fn explorer_processes() -> Result<Vec<u32>, String> {
+    let entries = process_entries().map_err(|e| format!("Could not list Explorer processes: {}", e.message()))?;
+    explorer_pids(&entries).map_err(|e| format!("Could not identify the current Windows session: {}", e.message()))
+}
+
 /// ToolhelpのプロセスとAlt+Tabの窓からkillの一覧を作る.
 pub fn process_items(wins: &[Win], descriptions: &mut HashMap<String, Option<String>>) -> Vec<Item> {
     let paths: HashMap<_, _> = wins.iter().map(|w| (w.pid, &w.exe)).collect();
-    let mut procs = Vec::new();
-    unsafe {
-        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            if Process32FirstW(snap, &mut pe).is_ok() {
-                loop {
-                    let pid = pe.th32ProcessID;
-                    let exe = from_wide(&pe.szExeFile);
-                    let path = paths.get(&pid).map_or_else(|| process_path(pid), |p| (*p).clone());
-                    procs.push(Proc { pid, exe, path });
-                    if Process32NextW(snap, &mut pe).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snap);
-        }
-    }
+    let entries = process_entries().unwrap_or_default();
+    let folders: Vec<_> = explorer_folder_windows(&explorer_pids(&entries).unwrap_or_default()).into_iter().map(|(hwnd, pid)| ExplorerFolder {
+        pid,
+        title: window_title(hwnd).unwrap_or_default(),
+        hung: unsafe { IsHungAppWindow(hwnd).as_bool() },
+    }).collect();
+    let taskbar = explorer_taskbar();
+    let taskbar_pid = taskbar.and_then(window_pid);
+    let taskbar_hung = taskbar.is_some_and(|hwnd| unsafe { IsHungAppWindow(hwnd).as_bool() });
+    let procs = entries.into_iter().map(|(pid, exe)| {
+        let path = paths.get(&pid).map_or_else(|| process_path(pid), |p| (*p).clone());
+        Proc { pid, exe, path }
+    }).collect();
     let wins = wins.iter().map(|w| WinInfo { pid: w.pid, title: w.title.clone() }).collect();
-    kill::items(procs, wins, std::process::id(), |path| cached_description(descriptions, path, file_description))
+    let mut describe = |path: &str| cached_description(descriptions, path, file_description);
+    let mut items = kill::items(procs, wins, std::process::id(), &mut describe);
+    kill::add_explorer(&mut items, &folders, taskbar_pid, taskbar_hung, explorer_path().unwrap_or_default(), describe);
+    items
 }
 
 fn cached_description(
@@ -188,6 +282,50 @@ fn version_words(info: &[u32], key: PCWSTR, length_in_bytes: bool) -> &[u16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_folder_enumeration_excludes_cloaked_windows() {
+        use windows::Win32::Foundation::{LRESULT, WPARAM};
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, UnregisterClassW,
+            WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap().into();
+            let class = w!("CabinetWClass");
+            let atom = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                lpszClassName: class,
+                ..Default::default()
+            });
+            assert_ne!(atom, 0);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(), class, w!("Test folder"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 200, 100, None, None, Some(instance), None,
+            ).unwrap();
+            let pid = std::process::id();
+            let before = explorer_folder_windows(&[pid]);
+            let cloak = 1u32;
+            let result = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&cloak as *const u32).cast(), 4);
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let after = explorer_folder_windows(&[pid]);
+            DestroyWindow(hwnd).unwrap();
+            UnregisterClassW(class, Some(instance)).unwrap();
+
+            result.unwrap();
+            assert!(visible);
+            assert!(before.contains(&(hwnd, pid)));
+            assert!(!after.contains(&(hwnd, pid)));
+        }
+    }
 
     #[test]
     fn unc_description_is_cached_without_reading() {

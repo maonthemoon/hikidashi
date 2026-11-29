@@ -2,14 +2,16 @@
 
 use super::storage::{env, expand, log};
 use super::util::{wide, WStr};
+use super::winlist;
 use hikidashi_core::attach::{self, SendWait, SendWaitStep};
 use hikidashi_core::builtin::SysAction;
 use hikidashi_core::config::{Config, OpenWith};
+use hikidashi_core::kill::{explorer_can_start, explorer_folder_pids, explorer_taskbar_returned, ExplorerAction};
 use hikidashi_core::manual;
 use hikidashi_core::openwith::{self, Target, ToolKind};
 use hikidashi_core::router::url_encode;
 use std::ffi::OsString;
-use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+use std::os::windows::{ffi::OsStringExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, HRESULT, PCWSTR, PWSTR};
@@ -29,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_BACK, VK_END, VK_RETURN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowTextW, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
+    EnumWindows, GetForegroundWindow, GetWindowTextW, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1021,6 +1023,80 @@ pub fn switch_to(hwnd: isize) {
         }
         let _ = SetForegroundWindow(h);
     }
+}
+
+/// 一覧で選んだ動作を, 実行時の窓とプロセスに対して行う.
+pub fn act_on_explorer(action: ExplorerAction) -> Result<(), String> {
+    let pids = winlist::explorer_processes()?;
+    let folders = winlist::explorer_folder_windows(&pids);
+    match action {
+        ExplorerAction::Close => {
+            let mut count = 0;
+            let mut failure = None;
+            for (hwnd, _) in folders {
+                match unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+                    Ok(()) => count += 1,
+                    Err(e) => { failure.get_or_insert_with(|| format!("Could not close Explorer folder window: {}", e.message())); }
+                }
+            }
+            log(&format!("kill: explorer close {count} folder windows"));
+            failure.map_or(Ok(()), Err)
+        }
+        ExplorerAction::Kill => {
+            let taskbar_pid = winlist::explorer_taskbar().and_then(winlist::window_pid)
+                .ok_or("Could not identify the Explorer taskbar process")?;
+            let pids = explorer_folder_pids(folders.into_iter().map(|(_, pid)| pid), taskbar_pid);
+            log(&format!("kill: explorer end folder processes {}", pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
+            kill(&pids)
+        }
+        ExplorerAction::Restart => restart_explorer(&pids),
+    }
+}
+
+fn restart_explorer(pids: &[u32]) -> Result<(), String> {
+    let path = winlist::explorer_path().ok_or("Could not locate explorer.exe")?;
+    let original_taskbar_pid = winlist::explorer_taskbar().and_then(winlist::window_pid);
+    let pids = pids.to_vec();
+    let handles: Vec<_> = pids.iter().filter_map(|&pid| unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()?;
+        Some((pid, OwnedHandle::from_raw_handle(handle.0)))
+    }).collect();
+    log("kill: explorer restart");
+    let result = kill(&pids);
+    std::thread::Builder::new().spawn(move || {
+        // TerminateProcessは終了を待たないため, 復帰を調べる前に別スレッドで待つ.
+        for (_, handle) in &handles {
+            unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 2000) };
+        }
+        let mut taskbar_present = false;
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(250));
+            let taskbar = winlist::explorer_taskbar();
+            taskbar_present = taskbar.is_some();
+            if explorer_taskbar_returned(taskbar.and_then(winlist::window_pid), original_taskbar_pid, &pids) {
+                log("kill: explorer came back by itself");
+                return;
+            }
+        }
+        // taskkillに回した場合も, 起動の前に元のタスクバーのプロセスが終了したか確認する.
+        let original_taskbar_exited = original_taskbar_pid.is_none_or(|pid| {
+            match handles.iter().find(|(target, _)| *target == pid) {
+                Some((_, handle)) => unsafe {
+                    WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_OBJECT_0
+                },
+                None => process_has_exited(pid),
+            }
+        });
+        if !explorer_can_start(taskbar_present, original_taskbar_exited) {
+            log("kill: explorer did not end");
+            return;
+        }
+        match std::process::Command::new(path).spawn() {
+            Ok(_) => log("kill: explorer started"),
+            Err(e) => log(&format!("kill: explorer could not start: {e}")),
+        }
+    }).map_err(|e| format!("Could not wait for Explorer to restart: {e}"))?;
+    result
 }
 
 /// プロセスを終了する(G2). 権限が足りなければUACを出してtaskkillで終了する(G3)

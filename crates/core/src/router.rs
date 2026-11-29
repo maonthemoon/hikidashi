@@ -306,7 +306,11 @@ pub(crate) fn catalog_row(src: Source, index: usize, it: &Item) -> Row {
         name: it.name.clone(),
         sub: it.sub.clone(),
         sub_bold: None,
-        tag: it.kind.tag(),
+        tag: if it.kind == Kind::Process {
+            crate::kill::ExplorerAction::from_target(&it.target).map_or(it.kind.tag(), crate::kill::ExplorerAction::tag)
+        } else {
+            it.kind.tag()
+        },
         positions: vec![],
         action: if alias_path { Action::Path(it.target.clone()) } else { Action::Item { source: src, index } },
         learn_key: Some(it.learn_key()),
@@ -322,8 +326,10 @@ fn item_row(src: Source, index: usize, it: &Item, hit: &Hit, ctx: &Ctx, query: &
     row.score = hit.score + kind_weight(it.kind) + exact_command_bonus(it, query) + ctx.learn.boost(query, key, ctx.now);
     row.positions.clone_from(&hit.positions);
     if it.kind == Kind::Process {
-        if let Some((exe, titles)) = it.keys.split_first() {
-            (row.sub, row.sub_bold) = crate::kill::sub_line(exe, it.data as usize, titles, hit.via.as_deref());
+        if crate::kill::ExplorerAction::from_target(&it.target).is_none() {
+            if let Some((exe, titles)) = it.keys.split_first() {
+                (row.sub, row.sub_bold) = crate::kill::sub_line(exe, it.data as usize, titles, hit.via.as_deref());
+            }
         }
     } else if let Some(v) = hit.via.as_ref().filter(|v| !v.eq_ignore_ascii_case(&it.name)) {
         // 別名で一致したときは2行目にその語を出す(なぜ出たかがわかるように)
@@ -804,7 +810,7 @@ mod tests {
         assert_eq!(snap[0].name, "Saved results");
     }
     use crate::builtin;
-    use crate::kill::{self, Proc, WinInfo};
+    use crate::kill::{self, ExplorerFolder, Proc, WinInfo};
     use std::sync::atomic::AtomicBool;
 
     struct FakeEnv;
@@ -937,6 +943,35 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sub, "EXCEL.EXE ×2 · 見積.xlsx - Excel, 請求.xlsx - Excel +1");
         assert_eq!(rows[0].sub_bold, None);
+    }
+
+    #[test]
+    fn explorer_kill_row_keeps_its_action_tag_and_subtitle_when_searching() {
+        let path = r"C:\Windows\explorer.exe";
+        for (hung, taskbar_pid, tag, subtitle) in [
+            (false, 10, "close", "Closes 1 folder window · desktop and taskbar stay"),
+            (true, 10, "kill", "Not responding · ends folder windows only · desktop and taskbar stay"),
+            (true, 11, "restart", "Not responding · restarts Explorer · desktop and taskbar disappear for a few seconds"),
+        ] {
+            let mut w = world();
+            let folders = [ExplorerFolder { pid: 11, title: "ダウンロード".into(), hung }];
+            let mut items = Vec::new();
+            kill::add_explorer(&mut items, &folders, Some(taskbar_pid), false, path.into(), |_| Some("エクスプローラー".into()));
+            w.procs = Catalog::new(items);
+            for query in ["k ", "k ダウンロード", "k explorer.exe"] {
+                let (mode, rows) = run(&w, query);
+                assert_eq!(mode, Mode::Kill);
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(row.name, "エクスプローラー");
+                assert_eq!(row.tag, tag);
+                assert!(row.warn);
+                assert_eq!(row.sub, subtitle);
+                assert_eq!(row.sub_bold, None);
+                assert_eq!(row.icon, Icon::Path(path.into()));
+                assert_eq!(row.action, Action::Item { source: Source::Processes, index: 0 });
+            }
+        }
     }
 
     #[test]

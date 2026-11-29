@@ -40,6 +40,7 @@ use hikidashi_core::config::{self, Config, KeyAction, KEY_ALT, KEY_CTRL, KEY_SHI
 use hikidashi_core::files::FileTable;
 use hikidashi_core::help;
 use hikidashi_core::hotkey::{Hotkey, State, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use hikidashi_core::kill::ExplorerAction;
 use hikidashi_core::learn::{History, Learn};
 use hikidashi_core::migemo::Dict;
 use hikidashi_core::pathlike;
@@ -2196,8 +2197,11 @@ impl App {
     }
 
     fn kill_processes(&mut self, item: &Item) -> Result<(), String> {
-        let pids: Vec<u32> = item.target.split(',').filter_map(|p| p.parse().ok()).collect();
         self.processes_fresh = false;
+        if let Some(action) = ExplorerAction::from_target(&item.target) {
+            return actions::act_on_explorer(action);
+        }
+        let pids: Vec<u32> = item.target.split(',').filter_map(|p| p.parse().ok()).collect();
         actions::kill(&pids)?;
         let exe = item.keys.first().unwrap_or(&item.name);
         let count = pids.len();
