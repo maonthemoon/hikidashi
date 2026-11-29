@@ -95,7 +95,7 @@ git clone https://github.com/maonthemoon/hikidashi.git
 | `a ` | アプリ | `bx ` | Box Drive |
 | `f ` | ファイルとフォルダー | `g ` | Googleで検索する |
 | `b ` | ブックマーク | `c ` | ChatGPTへの長い質問 |
-| `k ` | プロセス(`Enter`で確認なしに終わらせる) | `cb ` | クリップボードの履歴 |
+| `k ` | 動いているソフト(`Enter`で確認なしに全部のプロセスを終わらせる) | `cb ` | クリップボードの履歴 |
 | `w ` | WSLのホーム | `= ` | 計算(結果は`Ctrl+S`で保存) |
 | `snap ` | `Ctrl+S`で保存した結果 | `cal ` | Outlookの予定 |
 
