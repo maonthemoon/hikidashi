@@ -761,6 +761,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   --win-text3: var(--gray-600);
   --win-border: var(--gray-300);
   --win-faint: var(--gray-200);
+  --win-mode-line: #c4c1b6; --win-mode-text: #87867f; /* 絞っていないときのmodeの印(K84) */
   --win-accent: var(--clay);
   --win-accent-text: var(--clay-deep);
   --desk-h: 440px;
@@ -769,12 +770,12 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
   --win-bg: #1f1e1d; --win-subtle: #262624; --win-muted: #30302e; --win-text: #faf9f5; --win-text2: #d1cfc5; --win-text3: #9c9a92;
-  --win-border: #3d3d3a; --win-faint: #30302e; --win-accent-text: #e8956f;
+  --win-border: #3d3d3a; --win-faint: #30302e; --win-accent-text: #e8956f; --win-mode-line: #3d3d3a; --win-mode-text: #9c9a92;
   }
 }
 :root[data-theme="dark"] {
   --win-bg: #1f1e1d; --win-subtle: #262624; --win-muted: #30302e; --win-text: #faf9f5; --win-text2: #d1cfc5; --win-text3: #9c9a92;
-  --win-border: #3d3d3a; --win-faint: #30302e; --win-accent-text: #e8956f;
+  --win-border: #3d3d3a; --win-faint: #30302e; --win-accent-text: #e8956f; --win-mode-line: #3d3d3a; --win-mode-text: #9c9a92;
 }
 
 /* ---- デモ ---- */
@@ -808,6 +809,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .win__input::after { content: ""; position: absolute; inset: auto 0 0; height: 1px; background: var(--win-faint); transition: background 600ms var(--ease), height 600ms var(--ease); }
 .win__input.is-glow::after { background: var(--win-accent); height: 2px; transition: none; }
 .win__chip { flex: none; font-size: var(--win-sub-fs); background: var(--win-muted); border-radius: var(--radius-xs); padding: 2px var(--space-8); }
+.win__chip.is-faint { background: transparent; border: 1px dashed var(--win-mode-line); color: var(--win-mode-text); padding: 1px calc(var(--space-8) - 1px); }
 .win__text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .win__placeholder { color: var(--win-text3); overflow: hidden; text-overflow: ellipsis; }
 .caret { display: inline-block; width: 1px; height: 1.2em; margin-left: 1px; vertical-align: -0.2em; background: var(--win-text); animation: blink 1s steps(1) infinite; }
@@ -1397,7 +1399,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
   function showLauncher(text, rows, glow, chip, comp) {
     win.className = "win";
-    win.innerHTML = `<div class="win__input${glow ? " is-glow" : ""}">` + (chip ? `<span class="win__chip">${chip}</span>` : "") +
+    win.innerHTML = `<div class="win__input${glow ? " is-glow" : ""}">` + (chip ? `<span class="win__chip">${chip}</span>` : `<span class="win__chip is-faint">mode</span>`) +
       (text || comp ? `<span class="win__text">${esc(text)}${comp ? `<u>${esc(comp)}</u>` : ""}</span>` : chip ? "" : `<span class="win__placeholder">Search apps, files, bookmarks, or paste a path</span>`) +
       `<span class="caret" aria-hidden="true"></span></div><ul class="win__rows">${rowsHtml(rows)}</ul>`;
     win.hidden = false;
