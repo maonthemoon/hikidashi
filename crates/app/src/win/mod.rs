@@ -12,6 +12,8 @@ mod ext;
 mod icons;
 mod i18n;
 mod indexer;
+mod mode_ring;
+mod mode_slots;
 mod net;
 mod outlook;
 mod paint;
@@ -43,6 +45,7 @@ use hikidashi_core::hotkey::{Hotkey, State, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD
 use hikidashi_core::kill::ExplorerAction;
 use hikidashi_core::learn::{History, Learn};
 use hikidashi_core::migemo::Dict;
+use hikidashi_core::modering::{self, RingKeyAction, RingKind};
 use hikidashi_core::pathlike;
 use hikidashi_core::router::{self, Action, Ctx, Env, Mode, PathKind, Row, Source, Sources};
 use hikidashi_core::search::Prepared;
@@ -63,9 +66,9 @@ use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveCli
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::RichEdit::{EN_REQUESTRESIZE, EN_SELCHANGE, REQRESIZE};
-use windows::Win32::UI::Controls::{EM_GETRECT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, NMHDR};
+use windows::Win32::UI::Controls::{EM_GETRECT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, NMHDR, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_RIGHT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_RIGHT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -76,6 +79,7 @@ const WM_APP_SHOW: u32 = 0x8000 + 2;
 const WM_APP_QUIT: u32 = 0x8000 + 3;
 const TIMER_GLOW: usize = 2;
 const TIMER_QUICK: usize = 3;
+const TIMER_MODE_RING: usize = 4;
 const TIMER_SELECTION: usize = 77;
 /// 書く窓を整える頼み(K22. RichEditの通知の中では整えず, あとで行う)
 const WM_APP_COMPOSE: u32 = 0x8000 + 5;
@@ -86,6 +90,13 @@ const QUERY_MAGIC: usize = 0x4B51_0001;
 /// ファイルの結果を待つ時間. これより遅ければ先にほかの結果を出す
 const QUICK_MS: u32 = 60;
 
+fn client_area_animation() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
 
 /// Tabのメニューの1行
 #[derive(Clone)]
@@ -184,6 +195,12 @@ pub struct App {
     last_mouse: (i32, i32),
     /// 左ボタンを押した行(離したときに同じ行なら開く)
     press_row: Option<usize>,
+    chip_pressed: bool,
+    chip_hover: bool,
+    mode_ring: Option<mode_ring::Ring>,
+    ring_esc_held: bool,
+    /// ボタンで選んだモードと, 入力欄に残した文字を別々に扱う.
+    ring_query: bool,
     tables: Vec<Arc<FileTable>>,
     gen: u64,
     pending: Option<(u64, Vec<Row>)>,
@@ -381,6 +398,14 @@ impl App {
         }
     }
 
+    fn search_query<'a>(&self, input: &'a str, text: &'a str) -> (Mode, &'a str) {
+        if self.ring_query {
+            (self.mode, text)
+        } else {
+            router::parse(input, &self.config.prefixes())
+        }
+    }
+
     fn wsl_distro(&self) -> String {
         if !self.config.wsl.distro.is_empty() {
             return self.config.wsl.distro.clone();
@@ -423,7 +448,7 @@ impl App {
         f(&ctx)
     }
 
-    fn build_rows(&mut self, input: &str, hits: &[(usize, hikidashi_core::files::FileHit)], tables: &[Arc<FileTable>], help_words: Option<&str>) -> Vec<Row> {
+    fn build_rows(&mut self, (mode, text): (Mode, &str), hits: &[(usize, hikidashi_core::files::FileHit)], tables: &[Arc<FileTable>], help_words: Option<&str>) -> Vec<Row> {
         if let Some(words) = help_words {
             let mut plugins = self.ext.help_rows(&self.ext_taken());
             for s in &self.scripts {
@@ -433,9 +458,8 @@ impl App {
             }
             return help::rows(&self.config, &self.system, plugins, words);
         }
-        let (_, text) = router::parse(input, &self.config.prefixes());
         let prep = Prepared::new(text.trim(), self.dict.get());
-        let (mode, mut rows) = self.with_ctx(tables, |ctx| router::build(input, ctx, &prep, hits));
+        let mut rows = self.with_ctx(tables, |ctx| router::build_for_mode(mode, text, ctx, &prep, hits));
         // 引数を取るスクリプト(`ff 語`)の行は一番上に出す
         if mode == Mode::All {
             if let Some(r) = cscripts::arg_row(&self.scripts, text) {
@@ -457,6 +481,7 @@ impl App {
         self.ext.begin_refresh();
         let input = self.input();
         let text = self.edit_text();
+        let query = self.search_query(&input, &text);
         if text.trim() == ":stats" {
             self.rows = self.stats_rows();
             self.sel = 0;
@@ -466,7 +491,7 @@ impl App {
             return;
         }
         // ヘルプ, 履歴, 最近のもの, スクリプトの一覧は, ファイルの検索を使わず, すぐ出す
-        let help_rows = help::filter_words(self.mode, &text).map(|words| self.build_rows(&input, &[], &[], Some(words)));
+        let help_rows = help::filter_words(self.mode, &text).map(|words| self.build_rows(query, &[], &[], Some(words)));
         if let Some(rows) = help_rows.or_else(|| self.special_rows(&text)) {
             self.searcher.cancel();
             self.pending = None;
@@ -482,7 +507,7 @@ impl App {
         if self.mode == Mode::Kill && text.trim().is_empty() {
             self.unpicked_view = true;
         }
-        let quick = self.build_rows(&input, &[], &[], None);
+        let quick = self.build_rows(query, &[], &[], None);
         let qlen = text.trim().chars().count();
         let filtered = hikidashi_core::files::FileQuery::parse(text.trim()).is_structured();
         let want_files = match self.mode {
@@ -601,7 +626,8 @@ impl App {
         self.stats.last_search_ms = done.elapsed_ms;
         self.pending = None;
         let input = self.input();
-        let rows = self.build_rows(&input, &done.hits, &done.tables, None);
+        let text = self.edit_text();
+        let rows = self.build_rows(self.search_query(&input, &text), &done.hits, &done.tables, None);
         // 先に出した一覧で選びを動かしていなければ1行目を選ぶ
         self.set_rows(rows, done.tables);
     }
@@ -697,14 +723,6 @@ impl App {
         }
     }
 
-    fn chip_width(&self) -> i32 {
-        if self.mode == Mode::All && !self.capture {
-            0
-        } else {
-            paint::chip_width(self)
-        }
-    }
-
     fn position_edit(&self) {
         if !self.capture {
             let t = cue_for(self.mode);
@@ -713,7 +731,7 @@ impl App {
             }
         }
         let d = self.dpi;
-        let x = scale(theme::PAD_X, d) + if self.chip_width() > 0 { self.chip_width() + scale(10, d) } else { 0 };
+        let x = paint::chip_rect(self).right + scale(10, d);
         let eh = scale(theme::INPUT_FONT + 10, d);
         let y = (scale(theme::INPUT_H, d) - eh) / 2;
         let w = scale(theme::WIDTH - theme::PAD_X, d) - x;
@@ -723,7 +741,7 @@ impl App {
             let mut pt = [POINT { x: rc.left, y: rc.top }];
             windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(self.hwnd), &mut pt);
             if (pt[0].x, pt[0].y, rc.right - rc.left, rc.bottom - rc.top) != (x, y, w, eh) {
-                // 左の印が付いたり消えたりして動いたときは, 前の絵を写さずに全部描き直す(案内の文字の左が欠けたため. K43)
+                // 左の印の幅が変わったときは, 案内の文字が欠けないように全部描き直す(K43)
                 let _ = SetWindowPos(self.edit, None, x, y, w, eh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
                 let _ = InvalidateRect(Some(self.edit), None, true);
             }
@@ -734,6 +752,7 @@ impl App {
         if dpi == self.dpi {
             return;
         }
+        self.remove_mode_ring();
         self.dpi = dpi;
         self.fonts = Fonts::new(dpi);
         self.icons.set_size(scale(theme::ICON, dpi));
@@ -753,6 +772,7 @@ impl App {
     /// `select_all`なら前回の入力を全選択で残す(A3). 選んだ文字や`--query`の文字を入れて出すときは, カーソルを末尾に置く
     fn show_inner(&mut self, select_all: bool) {
         let _d = diag::doing("show the window");
+        self.remove_mode_ring();
         self.sync_theme();
         let t0 = self.stats.hotkey_at.take().unwrap_or_else(Instant::now);
         unsafe {
@@ -825,6 +845,14 @@ impl App {
     }
 
     fn hide(&mut self) {
+        self.close_mode_ring("hide");
+        self.chip_pressed = false;
+        self.chip_hover = false;
+        unsafe {
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
         self.script_view = false;
         self.snap_view = None;
         self.ext.reset();
@@ -965,6 +993,9 @@ impl App {
         if let Some(c) = &mut self.compose {
             c.apply_theme();
         }
+        if let Some(ring) = &mut self.mode_ring {
+            let _ = ring.redraw();
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
             let _ = InvalidateRect(Some(self.edit), None, true);
@@ -973,6 +1004,10 @@ impl App {
 
     fn reload_config(&mut self) {
         let (cfg, err) = storage::load_config();
+        if cfg.ui.mode_buttons != self.config.ui.mode_buttons || cfg.prefix != self.config.prefix {
+            self.remove_mode_ring();
+        }
+        log_config(&cfg, err.as_ref());
         self.sync_theme();
         let files_changed = cfg.files != self.config.files || cfg.wsl != self.config.wsl || cfg.apps != self.config.apps;
         self.config_error = err.map(|e| e.0);
@@ -1049,6 +1084,7 @@ impl App {
     // ---- 入力 ----
 
     fn on_text_changed(&mut self) {
+        self.ring_query = false;
         let text = self.edit_text();
         // 履歴から入れた文字はEN_CHANGEを通らないので, ここに来るのは自分で打ったとき
         self.history.reset();
@@ -1102,6 +1138,7 @@ impl App {
 
     /// 入力欄の文字を変える(EN_CHANGEはwith_appが使用中なので無視される)
     fn set_edit_text(&mut self, s: &str) {
+        self.ring_query = false;
         let w = WStr::new(s);
         unsafe {
             let _ = SetWindowTextW(self.edit, w.pcwstr());
@@ -1210,6 +1247,7 @@ impl App {
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        self.set_chip_hover(self.chip_at(x, y));
         let mut pt = POINT { x, y };
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
@@ -1237,6 +1275,24 @@ impl App {
             }
             return;
         }
+        let chip = self.chip_at(x, y);
+        if down && chip {
+            self.press_row = None;
+            self.chip_pressed = true;
+            unsafe { SetCapture(self.hwnd); }
+            return;
+        }
+        if !down && std::mem::take(&mut self.chip_pressed) {
+            unsafe { let _ = ReleaseCapture(); }
+            if chip && !self.close_mode_ring("chip") {
+                self.open_mode_ring();
+            }
+            return;
+        }
+        if down && self.close_mode_ring("click") {
+            self.press_row = None;
+            return;
+        }
         let hit = self.row_at(x, y);
         if down {
             self.press_row = hit;
@@ -1253,6 +1309,93 @@ impl App {
             }
             self.on_enter(0);
         }
+    }
+
+    fn chip_at(&self, x: i32, y: i32) -> bool {
+        if self.composing() || self.capture || y < 0 || y >= scale(theme::INPUT_H, self.dpi) {
+            return false;
+        }
+        let rc = paint::chip_rect(self);
+        x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+    }
+
+    fn set_chip_hover(&mut self, hover: bool) {
+        if self.chip_hover == hover {
+            return;
+        }
+        self.chip_hover = hover;
+        unsafe {
+            if hover {
+                let mut event = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut event);
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn open_mode_ring(&mut self) {
+        self.animations = client_area_animation();
+        let Some(mut ring) = mode_ring::Ring::open(self) else {
+            storage::log("mode ring: could not open");
+            return;
+        };
+        if ring.animating() && unsafe { SetTimer(Some(self.hwnd), TIMER_MODE_RING, 16, None) } == 0 {
+            ring.finish_animation();
+        }
+        self.mode_ring = Some(ring);
+        unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
+    }
+
+    fn remove_mode_ring(&mut self) -> bool {
+        if self.mode_ring.take().is_none() {
+            return false;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_MODE_RING);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        true
+    }
+
+    fn close_mode_ring(&mut self, reason: &str) -> bool {
+        if !self.remove_mode_ring() {
+            return false;
+        }
+        storage::log(&format!("mode ring: close {reason}"));
+        true
+    }
+
+    fn pick_mode_ring(&mut self, kind: RingKind, name: &str) {
+        self.remove_mode_ring();
+        let mode = kind.mode();
+        storage::log(&format!("mode ring: pick {name} (mode {})", paint::mode_label(mode)));
+        self.history.reset();
+        self.snap_view = None;
+        self.message = None;
+        if mode == Mode::ChatGpt && self.compose.is_some() {
+            self.start_chatgpt(self.edit_text().trim_start());
+            return;
+        }
+        self.mode = mode;
+        if kind == RingKind::More {
+            self.set_edit_text("? ");
+        }
+        self.ring_query = true;
+        self.refresh();
+    }
+
+    fn tick_mode_ring(&mut self) {
+        if let Some(ring) = &mut self.mode_ring {
+            let _ = ring.redraw();
+            ring.update_hover();
+            if ring.animating() {
+                return;
+            }
+        }
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_MODE_RING); }
     }
 
     /// 最近のものを出していて, まだ何も選んでいない
@@ -1292,6 +1435,18 @@ impl App {
 
     /// キーの処理. 処理したらtrue(入力欄には渡さない)
     fn on_key(&mut self, vk: u16, sys: bool, repeat: bool) -> bool {
+        let escape = vk == VK_ESCAPE.0;
+        match modering::key_action(self.mode_ring.is_some(), escape, repeat && self.ring_esc_held) {
+            RingKeyAction::CloseEscape => {
+                self.close_mode_ring("esc");
+                self.ring_esc_held = true;
+                return true;
+            }
+            RingKeyAction::ConsumeEscapeRepeat => return true,
+            RingKeyAction::Close => { self.close_mode_ring("key"); }
+            RingKeyAction::Continue if escape => self.ring_esc_held = false,
+            RingKeyAction::Continue => {}
+        }
         let down = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
@@ -1476,6 +1631,8 @@ impl App {
 
     /// 書く窓にする. `caret`がNoneなら最後にカーソルを置く
     fn enter_compose(&mut self, text: String, caret: Option<usize>) {
+        self.remove_mode_ring();
+        self.set_chip_hover(false);
         let dpi = self.dpi;
         let hide_marks = self.config.chatgpt.hide_marks;
         let Some(c) = &mut self.compose else { return };
@@ -2080,6 +2237,8 @@ impl App {
 
     /// ホットキーを登録しなおす. `selection`なら選んだ文字で開くホットキー, でなければメインのホットキー
     fn start_capture(&mut self, selection: bool) {
+        self.remove_mode_ring();
+        self.set_chip_hover(false);
         system::unregister_hotkey(self.hwnd);
         if self.sel_registered {
             system::unregister_hotkey_id(self.hwnd, system::HOTKEY_SELECTION_ID);
@@ -2184,8 +2343,9 @@ impl App {
 
     fn finish(&mut self, learn_key: Option<String>) {
         let input = self.input();
-        let (_, text) = router::parse(&input, &self.config.prefixes());
         if let Some(k) = learn_key {
+            let edit_text = self.edit_text();
+            let (_, text) = self.search_query(&input, &edit_text);
             self.learn.record(text, &k, util::now_secs());
             storage::save_learn(&self.learn);
         }
@@ -3449,6 +3609,8 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
+                let to = HWND(lparam.0 as *mut _);
+                let to = if to.is_invalid() { unsafe { GetForegroundWindow() } } else { to };
                 if app.composing() {
                     // 書く窓は出したまま, 添付の選択色を前面かどうかに合わせる
                     if app.draft_selection.is_all() {
@@ -3456,12 +3618,12 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
-                } else if loword(wparam.0) as u32 == WA_INACTIVE && app.visible() {
+                } else if loword(wparam.0) as u32 == WA_INACTIVE && app.visible()
+                    && !app.mode_ring.as_ref().is_some_and(|ring| to == ring.hwnd)
+                {
                     // 検索の窓は, ほかの窓をクリックしたら隠す(A3)
                     // 出して10秒以内なら, その窓を書く(確認18のA6: 貼ったら消えた. 再現しない)
                     if app.stats.shown_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10)) {
-                        let to = HWND(lparam.0 as *mut _);
-                        let to = if to.is_invalid() { unsafe { GetForegroundWindow() } } else { to };
                         let mut buf = [0u16; 256];
                         let n = unsafe { GetWindowTextW(to, &mut buf) }.max(0) as usize;
                         let title: String = String::from_utf16_lossy(&buf[..n]).chars().take(60).collect();
@@ -3531,8 +3693,39 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 app.on_mouse_move(loword(lparam.0 as usize) as i16 as i32, hiword(lparam.0 as usize) as i16 as i32);
                 Some(LRESULT(0))
             }
+            WM_MOUSELEAVE => {
+                app.set_chip_hover(false);
+                Some(LRESULT(0))
+            }
+            WM_SETCURSOR if HWND(wparam.0 as *mut _) == hwnd => {
+                let mut p = POINT::default();
+                unsafe {
+                    if GetCursorPos(&mut p).is_ok()
+                        && windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p).as_bool()
+                        && app.chip_at(p.x, p.y)
+                    {
+                        if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
+                            SetCursor(Some(cursor));
+                            return Some(LRESULT(1));
+                        }
+                    }
+                }
+                None
+            }
+            WM_CAPTURECHANGED => {
+                app.chip_pressed = false;
+                None
+            }
             WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 app.on_click(loword(lparam.0 as usize) as i16 as i32, hiword(lparam.0 as usize) as i16 as i32, msg == WM_LBUTTONDOWN);
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN if app.mode_ring.is_some() => {
+                let x = loword(lparam.0 as usize) as i16 as i32;
+                let y = hiword(lparam.0 as usize) as i16 as i32;
+                if !app.chip_at(x, y) {
+                    app.close_mode_ring("click");
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
@@ -3554,6 +3747,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                         paint::invalidate_line(app);
                     }
                     TIMER_QUICK => app.on_quick_timer(),
+                    TIMER_MODE_RING => app.tick_mode_ring(),
                     TIMER_SELECTION => app.on_selection_timer(),
                     _ => {}
                 }
@@ -3624,6 +3818,14 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
+                if wparam.0 as u32 == SPI_SETCLIENTAREAANIMATION.0 {
+                    app.animations = client_area_animation();
+                    if !app.animations {
+                        if let Some(ring) = &mut app.mode_ring {
+                            ring.finish_animation();
+                        }
+                    }
+                }
                 // Windowsのアプリのモード(ライト/ダーク)が変わった. 設定が「自動」なら追いかける(K39)
                 let what = if lparam.0 != 0 { unsafe { PCWSTR(lparam.0 as *const u16).to_string().unwrap_or_default() } } else { String::new() };
                 if what == "ImmersiveColorSet" {
@@ -3642,6 +3844,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                app.remove_mode_ring();
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))
             }
@@ -3746,6 +3949,9 @@ fn edit_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: us
             return r;
         }
         WM_IME_ENDCOMPOSITION => EDIT_IME.set(false),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            with_app(|app| app.close_mode_ring("click"));
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let sys = msg == WM_SYSKEYDOWN;
             let repeat = (lparam.0 >> 30) & 1 == 1;
@@ -3951,6 +4157,16 @@ fn send_query(text: &str) -> bool {
     }
 }
 
+fn log_config(cfg: &Config, err: Option<&config::ConfigError>) {
+    if let Some(err) = err {
+        storage::log(&format!("config error: {}", err.0));
+    } else if cfg.ui.mode_buttons.is_empty() {
+        storage::log("config: mode buttons (none)");
+    } else {
+        storage::log(&format!("config: mode buttons {}", cfg.ui.mode_buttons.join(", ")));
+    }
+}
+
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
         storage::log(&format!("panic: {info}"));
@@ -4031,6 +4247,7 @@ pub fn run() {
     unsafe { RegisterClassExW(&wc) };
     // テーマを決めてから窓と書く窓を作る(後で読むと, 書く窓の地がライトのままになる. K50)
     let (config, err) = storage::load_config();
+    log_config(&config, err.as_ref());
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -4098,13 +4315,7 @@ pub fn run() {
     let state = storage::load_state();
     let hotkey = state.hotkey.as_deref().and_then(Hotkey::parse);
     let exe_path = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let animations = {
-        let mut on = windows::core::BOOL(1);
-        unsafe {
-            let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-        }
-        on.as_bool()
-    };
+    let animations = client_area_animation();
     let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let app = App {
         hwnd,
@@ -4162,6 +4373,11 @@ pub fn run() {
         top: 0,
         last_mouse: (i32::MIN, i32::MIN),
         press_row: None,
+        chip_pressed: false,
+        chip_hover: false,
+        mode_ring: None,
+        ring_esc_held: false,
+        ring_query: false,
         tables: vec![],
         gen: 0,
         pending: None,

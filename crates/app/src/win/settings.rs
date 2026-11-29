@@ -7,7 +7,7 @@ use super::storage;
 use super::system;
 use super::theme::*;
 use super::util::{from_wide, hiword, loword, rgb, WStr};
-use super::{actions, dark, paint, parts};
+use super::{actions, dark, mode_slots, paint, parts};
 use parts::{brush, drop_sel, s, set_drop, surface, tint, Btn, Deco, Kind};
 use hikidashi_core::builtin;
 use hikidashi_core::config::{self, parse_enter_key, Command, CommandKind, Config, Files, OpenWith, ENTER_KEY_CHOICES};
@@ -74,6 +74,7 @@ const ID_RECENT: i32 = 230;
 const ID_CLIPHIST: i32 = 231;
 const ID_PFX: i32 = 700; // 700〜719(K62で12個にしたので, 110〜119から移した)
 const ID_PFX_EX: i32 = 720; // 720〜739
+const ID_MODE_SLOTS: i32 = 740;
 const ID_KEYS: i32 = 120; // 120〜124
 const ID_ROOTS: i32 = 200;
 const ID_ROOTS_ADD: i32 = 201;
@@ -658,6 +659,7 @@ fn register_classes() {
             RegisterClassExW(&wc);
         }
         parts::register_drop(hinst.into());
+        mode_slots::register(hinst.into());
     });
 }
 
@@ -945,7 +947,8 @@ fn scroll_to(panel: HWND, pos: i32) {
     let new = SCROLLINFO { cbSize: si.cbSize, fMask: SIF_POS, nPos: pos, ..Default::default() };
     unsafe {
         SetScrollInfo(panel, SB_VERT, &new, true);
-        ScrollWindowEx(panel, 0, si.nPos - pos, None, None, None, None, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+        // 表示範囲の外にある部品も, フォーカスが入る位置まで一緒に動かす.
+        let _ = ScrollWindow(panel, 0, si.nPos - pos, None, None);
         let _ = UpdateWindow(panel);
     }
 }
@@ -964,6 +967,16 @@ fn ensure_visible(panel: HWND, focus: HWND) {
             scroll_to(panel, if to < m * 5 { 0 } else { to });
         } else if r.bottom > pr.bottom {
             scroll_to(panel, pos + (r.bottom - pr.bottom) + m);
+        }
+    }
+}
+
+pub(super) fn mode_slots_focused(h: HWND) {
+    unsafe {
+        ensure_visible(GetAncestor(h, GA_PARENT), h);
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_ok() {
+            storage::log(&format!("settings: mode slots at {},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
         }
     }
 }
@@ -1171,6 +1184,7 @@ fn build(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE, a: OpenArgs, 
         p.card();
         let f = &c.prefix;
         let vals = [&f.app, &f.file, &f.bookmark, &f.kill, &f.wsl, &f.boxdrive, &f.google, &f.chatgpt, &f.clipboard, &f.calc, &f.snapshot, &f.calendar];
+        let mut prefixes = Vec::with_capacity(vals.len());
         for (i, (label, v)) in PREFIX_LABELS.iter().zip(vals).enumerate() {
             let y = p.row(44);
             let l = p.m.label(label);
@@ -1180,9 +1194,14 @@ fn build(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE, a: OpenArgs, 
             tint(ex, |p| p.text_tertiary);
             surface(ex, |p| p.card);
             p.at(ex, PAD + 236, y + 11, 200, 22);
-            p.field(ID_PFX + i as i32, v, ES_CENTER, p.right() - 80, y + 6, 80, CTL_H);
+            prefixes.push(p.field(ID_PFX + i as i32, v, ES_CENTER, p.right() - 80, y + 6, 80, CTL_H));
         }
         p.end_card();
+        p.group("Mode buttons", "Shown from the top when you click the mode label. Up to 5.");
+        let slots = p.m.raw(mode_slots::CLASS, &tr("Mode buttons"), WS_TABSTOP.0, WINDOW_EX_STYLE(0), ID_MODE_SLOTS, F_BODY);
+        mode_slots::make(slots, c.ui.mode_buttons.clone(), prefixes);
+        p.at(slots, PAD, p.y, BODY_W, mode_slots::HEIGHT);
+        p.y += mode_slots::HEIGHT + 20;
         sections.push(p.finish());
     }
     // Search(BoxとWSLもここ. K44)
@@ -1513,6 +1532,9 @@ impl Settings {
         c.search.clipboard_history = checked(item(h, ID_CLIPHIST));
         c.ui.language = selected_key(item(h, ID_LANG), &LANGS);
         c.ui.theme = selected_key(item(h, ID_THEME), &THEMES);
+        if let Some(names) = mode_slots::names(item(h, ID_MODE_SLOTS)) {
+            c.ui.mode_buttons = names;
+        }
         for (k, kind) in MENU_KINDS.iter().enumerate() {
             let list: Vec<String> = config::MENU_ITEMS
                 .iter()
@@ -1945,6 +1967,7 @@ impl Settings {
                 let i = (id - ID_PFX) as usize;
                 let h = item(self.hwnd, ID_PFX_EX + i as i32);
                 set_raw_text(h, &prefix_note(i, &text(item(self.hwnd, id))));
+                mode_slots::refresh(item(self.hwnd, ID_MODE_SLOTS));
                 vec![]
             }
             ID_OW_ADD => vec![Task::Editor(EditKind::OpenWith { index: None, ow: OpenWith { name: String::new(), exe: String::new(), args: String::new() } })],

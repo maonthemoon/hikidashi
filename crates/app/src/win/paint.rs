@@ -8,7 +8,7 @@ use super::App;
 use hikidashi_core::builtin::SysAction;
 use hikidashi_core::catalog::Kind;
 use hikidashi_core::help;
-use hikidashi_core::router::{Action, Icon, Row, Sym};
+use hikidashi_core::router::{Action, Icon, Mode, Row, Sym};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
@@ -35,7 +35,7 @@ pub(super) fn body_face() -> &'static str {
     F.get_or_init(|| pick_font(&["Noto Sans JP", "Yu Gothic UI", "Meiryo UI", "Segoe UI"]))
 }
 
-fn icon_face() -> &'static str {
+pub(super) fn icon_face() -> &'static str {
     static F: OnceLock<String> = OnceLock::new();
     F.get_or_init(|| pick_font(&["Segoe Fluent Icons", "Segoe MDL2 Assets"]))
 }
@@ -232,7 +232,7 @@ fn sym_glyph(s: Sym) -> char {
         Sym::Bookmark => glyph::BOOKMARK,
         Sym::Kill => glyph::KILL,
         Sym::Wsl => glyph::COMMAND,
-        Sym::Box => '\u{E753}',
+        Sym::Box => '\u{E7B8}',
         Sym::Globe => glyph::GLOBE,
         Sym::Chat => glyph::CHAT,
         Sym::Clipboard => '\u{E77F}',
@@ -248,6 +248,7 @@ fn sym_glyph(s: Sym) -> char {
         Sym::Display => '\u{E7F4}',
         Sym::Reload => '\u{E72C}',
         Sym::Search => '\u{E721}',
+        Sym::Help => '\u{E897}',
         Sym::Keyboard => '\u{E765}',
         Sym::Command => glyph::COMMAND,
         Sym::Extension => glyph::CODE,
@@ -260,24 +261,61 @@ fn draw_glyph(hdc: HDC, app: &App, g: char, x: i32, y: i32, size: i32, color: u3
 }
 
 /// 入力欄の左の印(K3)の幅
-pub fn chip_width(app: &App) -> i32 {
-    let label = chip_label(app);
-    if label.is_empty() {
-        return 0;
-    }
+fn chip_width(app: &App) -> i32 {
     unsafe {
         let hdc = GetDC(Some(app.hwnd));
-        let w = text_width(hdc, app.fonts.tag, &label) + s(16, app.dpi);
+        let w = text_width(hdc, app.fonts.tag, chip_label(app)) + 2 * s(8, app.dpi);
         ReleaseDC(Some(app.hwnd), hdc);
         w
     }
 }
 
-fn chip_label(app: &App) -> String {
+pub(super) fn mode_label(mode: Mode) -> &'static str {
+    if mode == Mode::All { "mode" } else { mode.label() }
+}
+
+fn chip_label(app: &App) -> &'static str {
     if app.capture {
-        return "hotkey".into();
+        return "hotkey";
     }
-    app.mode.label().to_string()
+    mode_label(app.mode)
+}
+
+pub(super) fn chip_rect(app: &App) -> RECT {
+    let left = s(PAD_X, app.dpi);
+    let height = s(26, app.dpi);
+    let top = (s(INPUT_H, app.dpi) - height) / 2;
+    RECT { left, top, right: left + chip_width(app), bottom: top + height }
+}
+
+fn draw_mode_chip(hdc: HDC, app: &App) {
+    let d = app.dpi;
+    let p = pal();
+    let mut rc = chip_rect(app);
+    let radius = s(6, d);
+    let hover = app.chip_hover && !app.capture;
+    let open = app.mode_ring.is_some();
+    let neutral = app.mode == Mode::All && !app.capture;
+    if hover || open {
+        let offset = s(if open { 4 } else { 3 }, d);
+        let outer = RECT { left: rc.left - offset, top: rc.top - offset, right: rc.right + offset, bottom: rc.bottom + offset };
+        super::parts::round_outline(hdc, &outer, radius + offset, s(2, d), p.accent, false);
+    }
+    let color = if open {
+        super::parts::round(hdc, &rc, radius, Some((p.accent, s(2, d))), p.bg);
+        p.accent_text
+    } else if neutral {
+        if hover {
+            round_fill(hdc, &rc, radius, p.bg_subtle);
+        }
+        let border = if is_dark() { p.border } else { 0xC4C1B6 };
+        super::parts::round_outline(hdc, &rc, radius, s(1, d).max(1), border, true);
+        if hover { p.text } else if is_dark() { p.text_tertiary } else { 0x87867F }
+    } else {
+        round_fill(hdc, &rc, radius, p.bg_muted);
+        p.text
+    };
+    draw_text(hdc, app.fonts.tag, chip_label(app), color, &mut rc, DT_CENTER | DT_VCENTER);
 }
 
 /// 入力欄の下の線の場所. 書く窓(K22)では下の案内の上
@@ -296,18 +334,27 @@ pub fn invalidate_line(app: &App) {
 }
 
 fn icon_of(row: &Row) -> (Option<String>, char) {
-    match &row.icon {
-        Icon::Path(p) => (Some(p.clone()), if row.tag == "folder" { glyph::FOLDER } else { glyph::FILE }),
-        Icon::Kind(Kind::Folder) => (Some(super::icons::FOLDER_KEY.to_string()), glyph::FOLDER),
-        Icon::Kind(k) => (None, kind_glyph(*k)),
-        Icon::Calc => (None, glyph::CALC),
-        Icon::ChatGpt => (None, glyph::CHAT),
-        Icon::Google => (None, glyph::GLOBE),
-        Icon::Web => (None, glyph::LINK),
-        Icon::Favicon(_) => (None, glyph::BOOKMARK),
-        Icon::Clip => (None, glyph::COPY),
-        Icon::Calendar => (None, glyph::CALENDAR),
-        Icon::Symbol(s) => (None, sym_glyph(*s)),
+    let path = match &row.icon {
+        Icon::Path(p) => Some(p.clone()),
+        Icon::Kind(Kind::Folder) => Some(super::icons::FOLDER_KEY.to_string()),
+        _ => None,
+    };
+    (path, line_glyph(&row.icon, row.tag == "folder"))
+}
+
+pub(super) fn line_glyph(icon: &Icon, is_folder: bool) -> char {
+    match icon {
+        Icon::Path(_) if is_folder => glyph::FOLDER,
+        Icon::Path(_) => glyph::FILE,
+        Icon::Kind(k) => kind_glyph(*k),
+        Icon::Calc => glyph::CALC,
+        Icon::ChatGpt => glyph::CHAT,
+        Icon::Google => glyph::GLOBE,
+        Icon::Web => glyph::LINK,
+        Icon::Favicon(_) => glyph::BOOKMARK,
+        Icon::Clip => glyph::COPY,
+        Icon::Calendar => glyph::CALENDAR,
+        Icon::Symbol(s) => sym_glyph(*s),
     }
 }
 
@@ -363,17 +410,7 @@ pub fn paint(app: &mut App) {
             return;
         }
 
-        // 入力欄の左の印
-        let label = chip_label(app);
-        if !label.is_empty() {
-            let cw = chip_width(app);
-            let ch = s(26, d);
-            let top = (s(INPUT_H, d) - ch) / 2;
-            let crc = RECT { left: s(PAD_X, d), top, right: s(PAD_X, d) + cw, bottom: top + ch };
-            round_fill(mem, &crc, s(6, d), pal().bg_muted);
-            let mut trc = crc;
-            draw_text(mem, app.fonts.tag, &label, pal().text, &mut trc, DT_CENTER | DT_VCENTER);
-        }
+        draw_mode_chip(mem, app);
 
         // 入力欄の下の線. 打つたびに一瞬クレイ色に光る(J2b)
         let lr = line_rect(app, w, h);

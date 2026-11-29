@@ -1,7 +1,7 @@
 //! ?の一覧と, 名前・説明・種類・別名での絞り込み(K69).
 
 use crate::catalog::{Catalog, Kind};
-use crate::config::Config;
+use crate::config::{Config, Prefix};
 use crate::router::{self, Action, Icon, Mode, Row, Source, Sym};
 
 const COMMAND_ICON: Icon = Icon::Kind(Kind::Command);
@@ -79,29 +79,52 @@ pub fn help_row(keyword: &str, name: &str, desc: &str, tag: &'static str) -> Ent
     Entry::new(name, desc, tag, icon, Action::Fill(format!("{keyword} ")), keyword)
 }
 
+/// `[prefix]`の設定名と, キーワードの行・モードボタンで使う名前とアイコン
+pub struct Keyword {
+    pub key: &'static str,
+    pub mode: Mode,
+    pub prefix: fn(&Prefix) -> &str,
+    pub name: &'static str,
+    desc: &'static str,
+    alias: &'static str,
+    pub icon: Icon,
+}
+
+impl Keyword {
+    const fn new(
+        key: &'static str, mode: Mode, prefix: fn(&Prefix) -> &str, name: &'static str,
+        desc: &'static str, alias: &'static str, icon: Icon,
+    ) -> Self {
+        Self { key, mode, prefix, name, desc, alias, icon }
+    }
+}
+
+pub(crate) static KEYWORDS: [Keyword; 12] = [
+    Keyword::new("app", Mode::App, |p| &p.app, "Apps", "Search only apps", "アプリ", Icon::Symbol(Sym::Apps)),
+    Keyword::new("file", Mode::File, |p| &p.file, "Files and folders", "Search only files and folders", "ファイル フォルダー", Icon::Symbol(Sym::Files)),
+    Keyword::new("bookmark", Mode::Bookmark, |p| &p.bookmark, "Bookmarks", "Search Chrome and Edge bookmarks", "ブックマーク", Icon::Symbol(Sym::Bookmark)),
+    Keyword::new("kill", Mode::Kill, |p| &p.kill, "End a process", "Choose a running app to end", "プロセス 終了 kill", Icon::Symbol(Sym::Kill)),
+    Keyword::new("wsl", Mode::Wsl, |p| &p.wsl, "WSL", "Search files in your WSL home", "wsl", Icon::Symbol(Sym::Wsl)),
+    Keyword::new("box", Mode::Box, |p| &p.boxdrive, "Box", "Search files in Box Drive", "box", Icon::Symbol(Sym::Box)),
+    Keyword::new("google", Mode::Google, |p| &p.google, "Google", "Search on Google", "検索", Icon::Symbol(Sym::Globe)),
+    Keyword::new("chatgpt", Mode::ChatGpt, |p| &p.chatgpt, "ChatGPT", "Write a long question to ChatGPT", "質問 chatgpt", Icon::Symbol(Sym::Chat)),
+    Keyword::new("clipboard", Mode::Clipboard, |p| &p.clipboard, "Clipboard history", "Text and files you copied", "クリップボード 履歴", Icon::Symbol(Sym::Clipboard)),
+    Keyword::new("calc", Mode::Calc, |p| &p.calc, "Calculator", "Numbers, formulas, RF", "計算 電卓 rf", Icon::Calc),
+    Keyword::new("snapshot", Mode::Snapshot, |p| &p.snapshot, "Saved results", "Results saved with Ctrl+S", "保存", Icon::Symbol(Sym::Save)),
+    Keyword::new("calendar", Mode::Calendar, |p| &p.calendar, "Calendar", "Outlook appointments", "予定 カレンダー outlook", Icon::Calendar),
+];
+
 fn keyword_entries(cfg: &Config) -> Vec<Entry> {
-    let p = &cfg.prefix;
-    let list: [(&str, &str, &str, &str, Icon); 12] = [
-        (&p.app, "Apps", "Search only apps", "アプリ", Icon::Symbol(Sym::Apps)),
-        (&p.file, "Files and folders", "Search only files and folders", "ファイル フォルダー", Icon::Symbol(Sym::Files)),
-        (&p.bookmark, "Bookmarks", "Search Chrome and Edge bookmarks", "ブックマーク", Icon::Symbol(Sym::Bookmark)),
-        (&p.kill, "End a process", "Choose a running app to end", "プロセス 終了 kill", Icon::Symbol(Sym::Kill)),
-        (&p.wsl, "WSL", "Search files in your WSL home", "wsl", Icon::Symbol(Sym::Wsl)),
-        (&p.boxdrive, "Box", "Search files in Box Drive", "box", Icon::Symbol(Sym::Box)),
-        (&p.google, "Google", "Search on Google", "検索", Icon::Symbol(Sym::Globe)),
-        (&p.chatgpt, "ChatGPT", "Write a long question to ChatGPT", "質問 chatgpt", Icon::Symbol(Sym::Chat)),
-        (&p.clipboard, "Clipboard history", "Text and files you copied", "クリップボード 履歴", Icon::Symbol(Sym::Clipboard)),
-        (&p.calc, "Calculator", "Numbers, formulas, RF", "計算 電卓 rf", Icon::Calc),
-        (&p.snapshot, "Saved results", "Results saved with Ctrl+S", "保存", Icon::Symbol(Sym::Save)),
-        (&p.calendar, "Calendar", "Outlook appointments", "予定 カレンダー outlook", Icon::Calendar),
-    ];
-    list.into_iter()
-        .filter(|(keyword, ..)| !keyword.is_empty())
-        .map(|(keyword, name, desc, alias, icon)| {
-            let mut entry = help_row(keyword, name, desc, "keyword");
-            entry.alias = format!("{keyword} {alias}");
-            entry.row.icon = icon;
-            entry
+    KEYWORDS.iter()
+        .filter_map(|mode| {
+            let keyword = (mode.prefix)(&cfg.prefix);
+            if keyword.is_empty() {
+                return None;
+            }
+            let mut entry = help_row(keyword, mode.name, mode.desc, "keyword");
+            entry.alias = format!("{keyword} {}", mode.alias);
+            entry.row.icon = mode.icon.clone();
+            Some(entry)
         })
         .collect()
 }

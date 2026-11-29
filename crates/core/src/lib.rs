@@ -19,6 +19,7 @@ pub mod config;
 pub mod iconpx;
 pub mod learn;
 pub mod help;
+pub mod modering;
 pub mod router;
 pub mod hotkey;
 pub mod openwith;
