@@ -42,6 +42,37 @@ pub enum RingKind {
     More,
 }
 
+impl RingKind {
+    pub fn mode(self) -> Mode {
+        match self {
+            Self::All | Self::More => Mode::All,
+            Self::Mode(mode) => mode,
+        }
+    }
+
+    pub fn is_current(self, mode: Mode) -> bool {
+        self != Self::More && self.mode() == mode
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RingKeyAction {
+    Continue,
+    Close,
+    CloseEscape,
+    ConsumeEscapeRepeat,
+}
+
+/// Escで閉じたあと, 同じ押下のリピートでランチャーまで隠れないようにする.
+pub fn key_action(open: bool, escape: bool, repeating_dismissed_escape: bool) -> RingKeyAction {
+    match (open, escape, repeating_dismissed_escape) {
+        (_, true, true) => RingKeyAction::ConsumeEscapeRepeat,
+        (true, true, false) => RingKeyAction::CloseEscape,
+        (true, false, _) => RingKeyAction::Close,
+        (false, _, _) => RingKeyAction::Continue,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RingItem {
     pub kind: RingKind,
@@ -70,6 +101,12 @@ pub struct Rect {
     pub bottom: f32,
 }
 
+impl Rect {
+    pub fn contains(self, point: Point) -> bool {
+        point.x >= self.left && point.x < self.right && point.y >= self.top && point.y < self.bottom
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub x: f32,
@@ -95,6 +132,36 @@ pub struct Layout {
     pub centers: Vec<Point>,
     /// すべてのボタンで名前の札を置く側.
     pub label_side: LabelSide,
+    /// 円弧と名前の札が収まるために, ランチャーの左に必要な幅(px).
+    pub arc_need: f32,
+}
+
+pub struct LabelWidths {
+    pub normal: f32,
+    pub bold: f32,
+}
+
+impl LabelWidths {
+    pub fn widest(&self) -> f32 {
+        self.normal.max(self.bold)
+    }
+}
+
+/// 名前の札の範囲. hoverでボタンが大きくなっても札の位置は保つ.
+pub fn label_rect(center: Point, name_width: f32, scale: f32, side: LabelSide) -> Rect {
+    let width = name_width + 2.0 * LABEL_PADDING * scale;
+    let gap = (BUTTON_DIAMETER / 2.0 + LABEL_GAP) * scale;
+    let left = match side {
+        LabelSide::Left => center.x - gap - width,
+        LabelSide::Right => center.x + gap,
+    };
+    let half_height = LABEL_HEIGHT * scale / 2.0;
+    Rect { left, top: center.y - half_height, right: left + width, bottom: center.y + half_height }
+}
+
+pub fn button_hit(point: Point, center: Point, radius: f32, label: Rect) -> bool {
+    let (dx, dy) = (point.x - center.x, point.y - center.y);
+    dx * dx + dy * dy <= radius * radius || label.contains(point)
 }
 
 /// 名前の幅をボタン1個につき1つ渡す. 幅と入力欄の高さは拡大後のpx.
@@ -116,11 +183,11 @@ pub fn layout(mark: Rect, name_widths: &[f32], scale: f32, work_area: Rect, wind
         })
         .collect();
 
-    let inside = centers.iter().zip(name_widths).any(|(center, width)| {
-        let label_left = center.x - half_button - (LABEL_GAP + 2.0 * LABEL_PADDING) * scale - width;
-        label_left < work_area.left
-    });
-    if inside {
+    let arc_left = centers.iter().zip(name_widths)
+        .map(|(&center, &width)| label_rect(center, width, scale, LabelSide::Left).left)
+        .fold(f32::INFINITY, f32::min);
+    let arc_need = (window.left - arc_left).max(0.0);
+    if arc_left < work_area.left {
         let input_bottom = window.top + input_height;
         let first_top = input_bottom + INSIDE_GAP * scale;
         let last_bottom = first_top + (name_widths.len() - 1) as f32 * spacing + 2.0 * half_button;
@@ -128,7 +195,7 @@ pub fn layout(mark: Rect, name_widths: &[f32], scale: f32, work_area: Rect, wind
         for (i, center) in centers.iter_mut().enumerate() {
             *center = Point { x: mark.left + half_button, y: first_top + half_button + i as f32 * spacing };
         }
-        return Layout { placement: Placement::Inside, centers, label_side: LabelSide::Right };
+        return Layout { placement: Placement::Inside, centers, label_side: LabelSide::Right, arc_need };
     }
 
     // 名前の札は中心の高さに置く. ボタンより低いので, 上下の端はボタンで決まる.
@@ -140,7 +207,7 @@ pub fn layout(mark: Rect, name_widths: &[f32], scale: f32, work_area: Rect, wind
             center.y += shift;
         }
     }
-    Layout { placement: Placement::Arc, centers, label_side: LabelSide::Left }
+    Layout { placement: Placement::Arc, centers, label_side: LabelSide::Left, arc_need }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -245,6 +312,24 @@ mod tests {
     }
 
     #[test]
+    fn more_returns_to_all_without_marking_more_current() {
+        assert_eq!(RingKind::More.mode(), Mode::All);
+        assert!(RingKind::All.is_current(Mode::All));
+        assert!(!RingKind::More.is_current(Mode::All));
+        assert!(!RingKind::All.is_current(Mode::Calc));
+        assert!(RingKind::Mode(Mode::Calc).is_current(Mode::Calc));
+    }
+
+    #[test]
+    fn escape_closes_only_the_ring_until_pressed_again() {
+        assert_eq!(key_action(true, true, false), RingKeyAction::CloseEscape);
+        assert_eq!(key_action(false, true, true), RingKeyAction::ConsumeEscapeRepeat);
+        assert_eq!(key_action(false, true, false), RingKeyAction::Continue);
+        assert_eq!(key_action(true, false, false), RingKeyAction::Close);
+        assert_eq!(key_action(false, false, false), RingKeyAction::Continue);
+    }
+
+    #[test]
     fn ring_names_and_icons_match_the_help_rows() {
         let mut cfg = Config::default();
         let help = crate::help::rows(&cfg, &Catalog::new(vec![]), vec![], "");
@@ -308,13 +393,46 @@ mod tests {
         let mark = Rect { left: 286.0, right: 314.0, ..MARK };
         let window = Rect { left: 280.0, ..WINDOW };
         let labels = [135.0; 3];
-        assert_eq!(layout(mark, &labels, 1.0, WORK_AREA, window, 52.0).placement, Placement::Arc);
+        let arc = layout(mark, &labels, 1.0, WORK_AREA, window, 52.0);
+        assert_eq!(arc.placement, Placement::Arc);
+        assert_eq!(arc.arc_need, 251.0);
         let inside = layout(mark, &labels, 1.5, WORK_AREA, window, 78.0);
         assert_eq!(inside.placement, Placement::Inside);
+        assert_eq!(inside.arc_need, 319.0);
         assert_eq!(inside.label_side, LabelSide::Right);
         assert_eq!(inside.centers, [
             Point { x: 316.0, y: 454.0 }, Point { x: 316.0, y: 526.0 }, Point { x: 316.0, y: 598.0 },
         ]);
+    }
+
+    #[test]
+    fn a_hover_label_past_the_left_edge_places_the_buttons_inside() {
+        let mark = Rect { left: 186.0, right: 214.0, ..MARK };
+        let window = Rect { left: 180.0, ..WINDOW };
+        let names = LabelWidths { normal: 64.0, bold: 65.0 };
+        let arc = layout(mark, &[0.0, names.normal, 0.0], 1.0, WORK_AREA, window, 52.0);
+        assert_eq!(arc.placement, Placement::Arc);
+        assert_eq!(label_rect(arc.centers[1], names.normal, 1.0, arc.label_side).left, 0.0);
+        assert_eq!(label_rect(arc.centers[1], names.widest(), 1.0, arc.label_side).left, -1.0);
+        let inside = layout(mark, &[0.0, names.widest(), 0.0], 1.0, WORK_AREA, window, 52.0);
+        assert_eq!(inside.placement, Placement::Inside);
+        assert_eq!(inside.arc_need, 181.0);
+        let normal_is_wider = LabelWidths { normal: 65.0, bold: 64.0 };
+        assert_eq!(normal_is_wider.widest(), names.widest());
+    }
+
+    #[test]
+    fn button_hits_the_circle_and_its_label_but_passes_through_the_gap() {
+        let center = Point { x: 100.0, y: 100.0 };
+        for (side, label_left, gap_x) in [(LabelSide::Left, 14.0, 77.0), (LabelSide::Right, 126.0, 123.0)] {
+            let label = label_rect(center, 50.0, 1.0, side);
+            assert_eq!(label, Rect { left: label_left, top: 91.0, right: label_left + 60.0, bottom: 109.0 });
+            assert!(button_hit(center, center, 20.0, label));
+            assert!(button_hit(Point { x: label_left + 10.0, y: 100.0 }, center, 20.0, label));
+            assert!(!button_hit(Point { x: gap_x, y: 100.0 }, center, 20.0, label));
+            assert!(!button_hit(Point { x: 119.0, y: 119.0 }, center, 20.0, label));
+            assert!(button_hit(Point { x: 121.0, y: 100.0 }, center, 22.0, label));
+        }
     }
 
     #[test]

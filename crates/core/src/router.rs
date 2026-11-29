@@ -636,27 +636,32 @@ pub fn right_arrow(caret_at_end: bool, action: Option<&Action>) -> RightArrow {
 pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> (Mode, Vec<Row>) {
     let prefixes = ctx.config.prefixes();
     let (mode, text) = parse(input, &prefixes);
+    (mode, build_for_mode(mode, text, ctx, prep, file_hits))
+}
+
+/// 選んだモードと入力欄の文字から行を作る. 文字の先頭にあるキーワードは読み直さない.
+pub fn build_for_mode(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> Vec<Row> {
     let text_trim = text.trim();
     // 計算の行は計算のモードのときだけ. 答えが出ないときは何も出さない(K50)
     if mode == Mode::Calc {
-        return (mode, calc::evaluate(text_trim).map(|c| calc_rows(&c)).unwrap_or_default());
+        return calc::evaluate(text_trim).map(|c| calc_rows(&c)).unwrap_or_default();
     }
     if text_trim.is_empty() {
-        return (mode, vec![]);
+        return vec![];
     }
     if let Some(words) = help::filter_words(mode, text_trim) {
-        return (mode, help::rows(ctx.config, ctx.sources.system, vec![], words));
+        return help::rows(ctx.config, ctx.sources.system, vec![], words);
     }
     if mode == Mode::Google {
-        return (mode, vec![google_row(text_trim)]);
+        return vec![google_row(text_trim)];
     }
     if mode == Mode::ChatGpt {
         let mut r = chatgpt_row(text_trim, ctx.config);
         r.sub = "Ask ChatGPT".into();
-        return (mode, vec![r]);
+        return vec![r];
     }
     if mode == Mode::All {
-        if let Some(p) = pathlike::detect(input) {
+        if let Some(p) = pathlike::detect(text) {
             let mut out = vec![path_row(p.clone(), ctx)];
             if let Pasted::WinPath(raw) = &p {
                 let kids = child_rows(raw, ctx);
@@ -666,7 +671,7 @@ pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileH
                 }
                 out.extend(kids);
             }
-            return (mode, out);
+            return out;
         }
     }
     let mut rows: Vec<Row> = Vec::new();
@@ -741,7 +746,7 @@ pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileH
     if out.is_empty() && mode == Mode::All && !filtered {
         out.push(chatgpt_row(text_trim, ctx.config));
     }
-    (mode, out)
+    out
 }
 
 #[cfg(test)]
@@ -852,6 +857,10 @@ mod tests {
     }
 
     fn run(w: &World, input: &str) -> (Mode, Vec<Row>) {
+        run_query(w, input, None)
+    }
+
+    fn run_query(w: &World, input: &str, selected: Option<Mode>) -> (Mode, Vec<Row>) {
         let tables = [&w.table];
         let ctx = Ctx {
             config: &w.cfg,
@@ -861,12 +870,15 @@ mod tests {
             now: 0,
             env: &FakeEnv,
         };
-        let (_, text) = parse(input, &w.cfg.prefixes());
+        let text = selected.map_or_else(|| parse(input, &w.cfg.prefixes()).1, |_| input);
         let prep = Prepared::new(text.trim(), None);
         let query = FileQuery::parse(text.trim()).prepare(None, 0);
         let cancel = AtomicBool::new(false);
         let hits: Vec<(usize, FileHit)> = w.table.search_query(&query, 50, &cancel, false).into_iter().map(|h| (0, h)).collect();
-        build(input, &ctx, &prep, &hits)
+        match selected {
+            Some(mode) => (mode, build_for_mode(mode, text, &ctx, &prep, &hits)),
+            None => build(input, &ctx, &prep, &hits),
+        }
     }
 
     fn names(rows: &[Row]) -> Vec<&str> {
@@ -882,6 +894,21 @@ mod tests {
         assert_eq!(rows[0].action, Action::Google("明日の天気".into()));
         let (_, rows) = run(&w, "how to rename a git branch");
         assert_eq!(rows[0].sub, "No results · Ctrl+Alt+Enter for Google");
+    }
+
+    #[test]
+    fn selected_mode_keeps_keyword_text_in_app_and_file_searches() {
+        let mut w = world();
+        w.apps = Catalog::new(vec![Item::new(Kind::App, "c notes", "", r"C:\notes.lnk")]);
+        let root = w.table.push(None, r"C:\notes", true, 0);
+        let file = w.table.push(Some(root), "c notes.txt", false, 0);
+        assert_eq!(run(&w, "c notes").0, Mode::ChatGpt);
+        let (_, rows) = run_query(&w, "c notes", Some(Mode::All));
+        assert!(names(&rows).contains(&"c notes"));
+        assert!(rows.iter().any(|r| r.action == Action::File { table: 0, id: file }));
+        let (_, rows) = run_query(&w, "c notes", Some(Mode::File));
+        assert!(!names(&rows).contains(&"c notes"));
+        assert!(rows.iter().any(|r| r.action == Action::File { table: 0, id: file }));
     }
 
     #[test]

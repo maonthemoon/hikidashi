@@ -12,8 +12,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::{
-    FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
-    GdipDeletePen, GdipDrawLines, GdipFillPath, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput,
+    DashStyleDot, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
+    GdipDeletePen, GdipDrawLines, GdipDrawPath, GdipFillPath, GdipSetPenDashStyle, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput,
     GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, LineCapRound, LineJoinRound, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, Status, UnitPixel,
 };
 use windows::Win32::UI::Controls::*;
@@ -34,7 +34,7 @@ fn dpi_of(h: HWND) -> u32 {
 
 // ---------------------------------------------------------------- 形(GDI+)
 
-fn gdiplus() -> bool {
+pub(super) fn gdiplus() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| unsafe {
         let mut token = 0usize;
@@ -71,19 +71,48 @@ unsafe fn fill_path(g: *mut GpGraphics, rc: &RECT, inset: f32, radius: f32, colo
     if wd <= 0.0 || ht <= 0.0 {
         return;
     }
-    let d = ((radius - inset).max(0.5) * 2.0).min(wd).min(ht);
+    fill_rounded(g, x, y, wd, ht, (radius - inset).max(0.5), argb(color));
+}
+
+unsafe fn rounded_path(x: f32, y: f32, wd: f32, ht: f32, radius: f32) -> *mut GpPath {
+    let d = (radius * 2.0).min(wd).min(ht);
     let mut path: *mut GpPath = std::ptr::null_mut();
-    let mut b: *mut GpSolidFill = std::ptr::null_mut();
     GdipCreatePath(FillModeAlternate, &mut path);
     GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
     GdipAddPathArc(path, x + wd - d, y, d, d, 270.0, 90.0);
     GdipAddPathArc(path, x + wd - d, y + ht - d, d, d, 0.0, 90.0);
     GdipAddPathArc(path, x, y + ht - d, d, d, 90.0, 90.0);
     GdipClosePathFigure(path);
-    GdipCreateSolidFill(argb(color), &mut b);
+    path
+}
+
+pub(super) unsafe fn fill_rounded(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+    let path = rounded_path(x, y, w, h, radius);
+    let mut b: *mut GpSolidFill = std::ptr::null_mut();
+    GdipCreateSolidFill(color, &mut b);
     GdipFillPath(g, b as *mut GpBrush, path);
     GdipDeleteBrush(b as *mut GpBrush);
     GdipDeletePath(path);
+}
+
+/// 角の丸い枠. 線はrcの内側に描く.
+pub(super) fn round_outline(hdc: HDC, rc: &RECT, radius: i32, width: i32, color: u32, dotted: bool) {
+    with_graphics(hdc, |g| unsafe {
+        let half = width as f32 / 2.0;
+        let path = rounded_path(
+            rc.left as f32 + half, rc.top as f32 + half,
+            (rc.right - rc.left - width) as f32, (rc.bottom - rc.top - width) as f32,
+            radius as f32 - half,
+        );
+        let mut pen = std::ptr::null_mut();
+        GdipCreatePen1(argb(color), width as f32, UnitPixel, &mut pen);
+        if dotted {
+            GdipSetPenDashStyle(pen, DashStyleDot);
+        }
+        GdipDrawPath(g, pen, path);
+        GdipDeletePen(pen);
+        GdipDeletePath(path);
+    });
 }
 
 /// 角の丸い四角. `border`は枠の色と太さ(px)
