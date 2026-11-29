@@ -24,6 +24,7 @@ pub struct Fonts {
     pub name: HFONT,
     pub name_bold: HFONT,
     pub sub: HFONT,
+    pub sub_bold: HFONT,
     pub tag: HFONT,
     pub icon: HFONT,
     pub icon_small: HFONT,
@@ -55,6 +56,7 @@ impl Fonts {
             name: font(b, s(NAME_FONT, dpi), 400),
             name_bold: font(b, s(NAME_FONT, dpi), 700),
             sub: font(b, s(SUB_FONT, dpi), 400),
+            sub_bold: font(b, s(SUB_FONT, dpi), 700),
             tag: font(b, s(TAG_FONT, dpi), 400),
             icon: font(icon_face(), s(18, dpi), 400),
             icon_small: font(icon_face(), s(15, dpi), 400),
@@ -65,7 +67,7 @@ impl Fonts {
 impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
-            for f in [self.input, self.name, self.name_bold, self.sub, self.tag, self.icon, self.icon_small] {
+            for f in [self.input, self.name, self.name_bold, self.sub, self.sub_bold, self.tag, self.icon, self.icon_small] {
                 let _ = DeleteObject(f.into());
             }
         }
@@ -162,23 +164,30 @@ fn draw_name(hdc: HDC, app: &App, name: &str, positions: &[u32], x: i32, y: i32,
             _ => runs.push((c.to_string(), b)),
         }
     }
-    let f = |b: bool| if b { app.fonts.name_bold } else { app.fonts.name };
-    let total: i32 = runs.iter().map(|(t, b)| text_width(hdc, f(*b), t)).sum();
+    let runs: Vec<_> = runs.iter().map(|(t, bold)| (t.as_str(), if *bold { app.fonts.name_bold } else { app.fonts.name })).collect();
+    draw_runs(hdc, &runs, app.fonts.name, x, y, max_w, color);
+}
+
+/// 異なる太さの文字を続けて描く. 全部が入らないときは「…」の幅を取ってから切る.
+fn draw_runs(hdc: HDC, runs: &[(&str, HFONT)], normal: HFONT, x: i32, y: i32, max_w: i32, color: u32) {
+    let total: i32 = runs.iter().map(|&(t, font)| text_width(hdc, font, t)).sum();
     let ell = "…";
-    let ell_w = text_width(hdc, app.fonts.name, ell);
-    let mut limit = if total > max_w { max_w - ell_w } else { i32::MAX };
+    let ell_w = text_width(hdc, normal, ell);
+    let clipped = total > max_w;
+    let mut limit = if clipped { max_w - ell_w } else { max_w };
+    if limit < 0 {
+        return;
+    }
     let mut cx = x;
     unsafe {
         SetTextColor(hdc, rgb(color));
-        for (t, b) in &runs {
-            let font = f(*b);
-            let mut part = t.clone();
-            let mut wpart = text_width(hdc, font, &part);
-            if wpart > limit {
-                while !part.is_empty() && wpart > limit {
-                    part.pop();
-                    wpart = text_width(hdc, font, &part);
-                }
+        for &(t, font) in runs {
+            let mut part = t;
+            let mut width = text_width(hdc, font, part);
+            while width > limit {
+                let Some((i, _)) = part.char_indices().next_back() else { break };
+                part = &part[..i];
+                width = text_width(hdc, font, part);
             }
             if !part.is_empty() {
                 let old = SelectObject(hdc, font.into());
@@ -186,15 +195,17 @@ fn draw_name(hdc: HDC, app: &App, name: &str, positions: &[u32], x: i32, y: i32,
                 let _ = TextOutW(hdc, cx, y, &wv);
                 SelectObject(hdc, old);
             }
-            cx += wpart;
-            limit -= wpart;
+            cx += width;
+            limit -= width;
             if part.len() < t.len() {
-                let old = SelectObject(hdc, app.fonts.name.into());
-                let wv: Vec<u16> = ell.encode_utf16().collect();
-                let _ = TextOutW(hdc, cx, y, &wv);
-                SelectObject(hdc, old);
                 break;
             }
+        }
+        if clipped {
+            let old = SelectObject(hdc, normal.into());
+            let wv: Vec<u16> = ell.encode_utf16().collect();
+            let _ = TextOutW(hdc, cx, y, &wv);
+            SelectObject(hdc, old);
         }
     }
 }
@@ -624,7 +635,14 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
         let top = y + (rh - name_h - sub_h - s(1, d)) / 2;
         draw_name(hdc, app, &name, if confirm { &[] } else { &row.positions }, nx, top, max_w, color, bold);
         let mut src = RECT { left: nx, top: top + name_h + s(1, d), right: nx + max_w, bottom: top + name_h + s(1, d) + sub_h };
-        let path_like = sub.contains('\\');
-        draw_text(hdc, app.fonts.sub, &sub, pal().text_tertiary, &mut src, if path_like { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
+        if let Some((start, end)) = row.sub_bold.filter(|_| !confirm) {
+            let byte_at = |i| sub.char_indices().nth(i as usize).map_or(sub.len(), |(byte, _)| byte);
+            let (start, end) = (byte_at(start), byte_at(end));
+            let runs = [(&sub[..start], app.fonts.sub), (&sub[start..end], app.fonts.sub_bold), (&sub[end..], app.fonts.sub)];
+            draw_runs(hdc, &runs, app.fonts.sub, src.left, src.top, max_w, pal().text_tertiary);
+        } else {
+            let path_like = row.tag != Kind::Process.tag() && sub.contains('\\');
+            draw_text(hdc, app.fonts.sub, &sub, pal().text_tertiary, &mut src, if path_like { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
+        }
     }
 }

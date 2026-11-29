@@ -160,7 +160,7 @@ fn starts_with_word<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn plain_row(name: &str, sub: &str, tag: &'static str, action: Action, icon: Icon, warn: bool) -> Row {
-    Row { name: name.to_string(), sub: sub.to_string(), tag, positions: vec![], action, learn_key: None, warn, icon, score: 0 }
+    Row { name: name.to_string(), sub: sub.to_string(), sub_bold: None, tag, positions: vec![], action, learn_key: None, warn, icon, score: 0 }
 }
 
 /// 引数を取る`run`のスクリプトの名前(キーワード, ファイル名, タイトル)のあとに文字があれば, 実行の行を作る
@@ -353,7 +353,7 @@ impl ListCache {
                     (None, Some(p)) => ("file", Icon::Path(p.clone())),
                     _ => ("copy", Icon::Calc),
                 };
-                Row { name: e.title.clone(), sub: e.subtitle.clone(), tag, positions, action: entry_action(e), learn_key: None, warn: false, icon, score: 0 }
+                Row { name: e.title.clone(), sub: e.subtitle.clone(), sub_bold: None, tag, positions, action: entry_action(e), learn_key: None, warn: false, icon, score: 0 }
             })
             .collect()
     }

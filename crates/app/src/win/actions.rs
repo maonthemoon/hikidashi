@@ -12,14 +12,14 @@ use std::ffi::OsString;
 use std::os::windows::{ffi::OsStringExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use windows::core::{w, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, WPARAM, S_FALSE, S_OK};
+use windows::core::{w, BOOL, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM, S_FALSE, S_OK};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 use windows::Win32::UI::Shell::{AssocQueryStringW, SHEmptyRecycleBinW, ShellExecuteW, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, SHERB_NOCONFIRMATION, SHERB_NOSOUND};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, IUIAutomationElementArray, TreeScope_Descendants, UIA_CONTROLTYPE_ID, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
@@ -1026,24 +1026,108 @@ pub fn switch_to(hwnd: isize) {
 /// プロセスを終了する(G2). 権限が足りなければUACを出してtaskkillで終了する(G3)
 pub fn kill(pids: &[u32]) -> Result<(), String> {
     let mut denied = Vec::new();
+    let mut failure = None;
     for &pid in pids {
-        unsafe {
-            match OpenProcess(PROCESS_TERMINATE, false, pid) {
-                Ok(h) => {
-                    if TerminateProcess(h, 1).is_err() {
-                        denied.push(pid);
-                    }
-                    let _ = CloseHandle(h);
-                }
-                Err(_) => denied.push(pid),
+        match terminate_pid(pid) {
+            Ok(true) => {}
+            Ok(false) => denied.push(pid),
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) || e.code() == HRESULT::from_win32(ERROR_PRIVILEGE_NOT_HELD.0) => denied.push(pid),
+            Err(e) => {
+                failure.get_or_insert_with(|| format!("Could not end process {pid}: {}", e.message()));
             }
         }
     }
-    if denied.is_empty() {
-        return Ok(());
+    if !denied.is_empty() {
+        let args: Vec<String> = denied.iter().map(|p| format!("/PID {p}")).collect();
+        shell("runas", "taskkill.exe", &format!("/F {}", args.join(" ")), "", true)?;
     }
-    let args: Vec<String> = denied.iter().map(|p| format!("/PID {p}")).collect();
-    shell("runas", "taskkill.exe", &format!("/F {}", args.join(" ")), "", true)
+    failure.map_or(Ok(()), Err)
+}
+
+// falseなら終了を確認できず, taskkillでの再試行が必要.
+fn terminate_pid(pid: u32) -> windows::core::Result<bool> {
+    unsafe {
+        let h = match OpenProcess(PROCESS_TERMINATE, false, pid) {
+            Ok(h) => h,
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        // 終了済みでもTerminateProcessは失敗する. そのときだけ別の権限で確認する.
+        let ended = TerminateProcess(h, 1).is_ok() || process_has_exited(pid);
+        let _ = CloseHandle(h);
+        Ok(ended)
+    }
+}
+
+fn process_has_exited(pid: u32) -> bool {
+    check_exit(pid, PROCESS_SYNCHRONIZE, |h| match unsafe { WaitForSingleObject(h, 0) } {
+        WAIT_OBJECT_0 => Some(true),
+        WAIT_TIMEOUT => Some(false),
+        _ => None,
+    })
+    .or_else(|| {
+        check_exit(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| {
+            let mut code = 0;
+            unsafe { GetExitCodeProcess(h, &mut code) }.ok()?;
+            Some(code != STILL_ACTIVE.0 as u32)
+        })
+    })
+    .unwrap_or(false)
+}
+
+fn check_exit(pid: u32, access: PROCESS_ACCESS_RIGHTS, check: impl FnOnce(HANDLE) -> Option<bool>) -> Option<bool> {
+    unsafe {
+        match OpenProcess(access, false, pid) {
+            Ok(h) => {
+                let result = check(h);
+                let _ = CloseHandle(h);
+                result
+            }
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => Some(true),
+            Err(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod kill_tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Threading::CREATE_SUSPENDED;
+
+    #[test]
+    fn invalid_process_id_is_already_done() {
+        // PID 0を開くとERROR_INVALID_PARAMETERになる.
+        assert!(terminate_pid(0).unwrap());
+        assert!(process_has_exited(0));
+    }
+
+    #[test]
+    fn exited_process_with_open_handle_is_already_done() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(terminate_pid(child.id()).unwrap());
+    }
+
+    #[test]
+    fn terminates_running_process_with_terminate_access() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED.0)
+            .spawn()
+            .unwrap();
+        let ended = terminate_pid(child.id());
+        let wait = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 5000) };
+        if wait != WAIT_OBJECT_0 {
+            let _ = child.kill();
+        }
+        assert!(ended.unwrap());
+        assert_eq!(wait, WAIT_OBJECT_0);
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
 }
 
 pub fn system(a: SysAction, hwnd: HWND) -> Result<(), String> {

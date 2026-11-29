@@ -178,7 +178,7 @@ pub fn rows(h: &ClipHistory, query: &str, now: u64, tz: i64, exists: impl Fn(&st
                     (name, format!("{head} · {when} · {parent}"), icon)
                 }
             };
-            Row { name, sub, tag: "paste", positions: vec![], action: Action::Clip(e.id), learn_key: None, warn: false, icon, score: 0 }
+            Row { name, sub, sub_bold: None, tag: "paste", positions: vec![], action: Action::Clip(e.id), learn_key: None, warn: false, icon, score: 0 }
         })
         .collect()
 }

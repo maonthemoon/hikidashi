@@ -1,11 +1,13 @@
 //! 開いている窓とプロセスの一覧. 窓の切り替え(H4), 起動中のアプリを前に出す(C3), kill(G1)で共通に使う.
 
-use super::util::from_wide;
+use super::util::{from_wide, WStr};
 use hikidashi_core::catalog::{Item, Kind};
+use hikidashi_core::kill::{self, Proc, WinInfo};
 use std::collections::HashMap;
-use windows::core::BOOL;
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoExW, GetFileVersionInfoSizeExW, VerQueryValueW, FILE_VER_GET_LOCALISED};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -99,35 +101,19 @@ pub fn window_items(wins: &[Win]) -> Vec<Item> {
         .collect()
 }
 
-/// killの一覧(G1). 窓のあるプロセスは窓のタイトルで1行ずつ, 窓のないものは名前でまとめる.
-/// targetにプロセスIDをカンマ区切りで入れる.
-pub fn process_items(wins: &[Win]) -> Vec<Item> {
-    let mut out = Vec::new();
-    let mut win_count: HashMap<u32, usize> = HashMap::new();
-    for w in wins {
-        *win_count.entry(w.pid).or_default() += 1;
-    }
-    for w in wins {
-        let others = win_count.get(&w.pid).copied().unwrap_or(1) > 1;
-        let sub = if others { format!("{} · Also closes its other windows", exe_name(&w.exe)) } else { exe_name(&w.exe) };
-        let mut it = Item::new(Kind::Process, w.title.clone(), sub, w.pid.to_string());
-        it.args = w.exe.clone();
-        it.keys.push(exe_name(&w.exe));
-        out.push(it);
-    }
-    // 窓のないプロセスを名前でまとめる
-    let mut groups: HashMap<String, Vec<u32>> = HashMap::new();
-    let own = std::process::id();
+/// ToolhelpのプロセスとAlt+Tabの窓からkillの一覧を作る.
+pub fn process_items(wins: &[Win], descriptions: &mut HashMap<String, Option<String>>) -> Vec<Item> {
+    let paths: HashMap<_, _> = wins.iter().map(|w| (w.pid, &w.exe)).collect();
+    let mut procs = Vec::new();
     unsafe {
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             if Process32FirstW(snap, &mut pe).is_ok() {
                 loop {
                     let pid = pe.th32ProcessID;
-                    if pid > 4 && pid != own && !win_count.contains_key(&pid) {
-                        let name = from_wide(&pe.szExeFile);
-                        groups.entry(name).or_default().push(pid);
-                    }
+                    let exe = from_wide(&pe.szExeFile);
+                    let path = paths.get(&pid).map_or_else(|| process_path(pid), |p| (*p).clone());
+                    procs.push(Proc { pid, exe, path });
                     if Process32NextW(snap, &mut pe).is_err() {
                         break;
                     }
@@ -136,19 +122,88 @@ pub fn process_items(wins: &[Win]) -> Vec<Item> {
             let _ = CloseHandle(snap);
         }
     }
-    // Windowsの中心のプロセスは出さない(終了するとWindowsが止まる)
-    const SYSTEM: &[&str] = &[
-        "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe", "fontdrvhost.exe", "dwm.exe",
-        "memory compression", "secure system", "lsaiso.exe", "sihost.exe", "ctfmon.exe", "explorer.exe", "conhost.exe", "msmpeng.exe", "audiodg.exe",
-    ];
-    let mut names: Vec<_> = groups.into_iter().filter(|(n, _)| !SYSTEM.contains(&n.to_lowercase().as_str())).collect();
-    names.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-    for (name, pids) in names {
-        let shown = if pids.len() > 1 { format!("{} ×{}", name, pids.len()) } else { name.clone() };
-        let ids: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
-        let mut it = Item::new(Kind::Process, shown, "No window", ids.join(","));
-        it.keys.push(name);
-        out.push(it);
+    let wins = wins.iter().map(|w| WinInfo { pid: w.pid, title: w.title.clone() }).collect();
+    kill::items(procs, wins, std::process::id(), |path| cached_description(descriptions, path, file_description))
+}
+
+fn cached_description(
+    descriptions: &mut HashMap<String, Option<String>>,
+    path: &str,
+    read: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    descriptions
+        .entry(path.to_string())
+        .or_insert_with(|| {
+            // 共有の応答待ちで一覧の操作が止まらないよう, UNCパスは読み取らない.
+            if path.starts_with(r"\\") {
+                None
+            } else {
+                read(path)
+            }
+        })
+        .clone()
+}
+
+/// バージョン情報の言語とコードページからFileDescriptionを読む.
+fn file_description(path: &str) -> Option<String> {
+    let path = WStr::new(path);
+    let mut handle = 0;
+    let size = unsafe { GetFileVersionInfoSizeExW(FILE_VER_GET_LOCALISED, path.pcwstr(), &mut handle) };
+    if size == 0 {
+        return None;
     }
-    out
+    let mut info = vec![0u32; (size as usize).div_ceil(4)];
+    unsafe { GetFileVersionInfoExW(FILE_VER_GET_LOCALISED, path.pcwstr(), None, size, info.as_mut_ptr().cast()) }.ok()?;
+
+    let translation = version_words(&info, w!(r"\VarFileInfo\Translation"), true);
+    let preferred = match translation {
+        [lang, codepage, ..] => Some((*lang, *codepage)),
+        _ => None,
+    };
+    preferred.into_iter().chain([(0x0409, 0x04B0), (0x0409, 0x04E4)]).find_map(|(lang, codepage)| {
+        let key = WStr::new(&format!(r"\StringFileInfo\{lang:04X}{codepage:04X}\FileDescription"));
+        let description = from_wide(version_words(&info, key.pcwstr(), false));
+        (!description.trim().is_empty()).then_some(description)
+    })
+}
+
+// Translationの長さはバイト数, FileDescriptionの長さはUTF-16の文字単位.
+fn version_words(info: &[u32], key: PCWSTR, length_in_bytes: bool) -> &[u16] {
+    let mut value = std::ptr::null_mut();
+    let mut len = 0;
+    if !unsafe { VerQueryValueW(info.as_ptr().cast(), key, &mut value, &mut len) }.as_bool() {
+        return &[];
+    }
+    let len = len as usize;
+    let words = if length_in_bytes { len / 2 } else { len };
+    let start = info.as_ptr() as usize;
+    let addr = value as usize;
+    let end = start + std::mem::size_of_val(info);
+    if addr < start || addr > end || addr % 2 != 0 || words > (end - addr) / 2 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(value.cast(), words) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unc_description_is_cached_without_reading() {
+        let mut descriptions = HashMap::new();
+        for path in [r"\\server\share\app.exe", r"\\?\UNC\server\share\app.exe"] {
+            assert_eq!(cached_description(&mut descriptions, path, |_| panic!("unexpected read")), None);
+            assert_eq!(descriptions.get(path), Some(&None));
+        }
+    }
+
+    #[test]
+    fn local_description_is_read_once() {
+        let mut descriptions = HashMap::new();
+        let path = r"C:\Apps\app.exe";
+        let description = Some("Example app".to_string());
+        assert_eq!(cached_description(&mut descriptions, path, |_| description.clone()), description);
+        assert_eq!(cached_description(&mut descriptions, path, |_| panic!("unexpected read")), description);
+    }
 }

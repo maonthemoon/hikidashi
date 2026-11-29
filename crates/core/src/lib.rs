@@ -10,6 +10,7 @@ pub mod manual;
 pub mod migemo;
 pub mod romaji;
 pub mod catalog;
+pub mod kill;
 pub mod files;
 pub mod boxdrive;
 pub mod search;

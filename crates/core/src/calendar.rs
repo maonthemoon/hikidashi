@@ -192,7 +192,7 @@ pub fn filter<'a>(events: &'a [Event], query: &str, now: u64, tz: i64) -> Vec<&'
 }
 
 fn row(name: String, sub: String, tag: &'static str, action: Action) -> Row {
-    Row { name, sub, tag, positions: vec![], action, learn_key: None, warn: false, icon: Icon::Calendar, score: 0 }
+    Row { name, sub, sub_bold: None, tag, positions: vec![], action, learn_key: None, warn: false, icon: Icon::Calendar, score: 0 }
 }
 
 /// 何もしない行(`Enter`を押しても何も起きない)

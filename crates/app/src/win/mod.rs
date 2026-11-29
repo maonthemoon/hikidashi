@@ -48,6 +48,7 @@ use hikidashi_core::search::Prepared;
 use indexer::Shared;
 use searcher::{Job, Searcher};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime};
@@ -161,6 +162,7 @@ pub struct App {
     windows: Catalog,
     processes: Catalog,
     processes_fresh: bool,
+    process_descriptions: HashMap<String, Option<String>>,
     settings: Catalog,
     system: Catalog,
     commands: Catalog,
@@ -472,7 +474,7 @@ impl App {
         }
         if self.mode == Mode::Kill && !self.processes_fresh {
             let wins = winlist::windows(self.hwnd.0 as isize);
-            self.processes = Catalog::new(winlist::process_items(&wins));
+            self.processes = Catalog::new(winlist::process_items(&wins, &mut self.process_descriptions));
             self.processes_fresh = true;
         }
         let quick = self.build_rows(&input, &[], &[], None);
@@ -1027,6 +1029,7 @@ impl App {
             .map(|(name, sub)| Row {
                 name,
                 sub,
+                sub_bold: None,
                 tag: "copy",
                 positions: vec![],
                 action: Action::Copy(all.clone()),
@@ -2192,6 +2195,17 @@ impl App {
         self.layout();
     }
 
+    fn kill_processes(&mut self, item: &Item) -> Result<(), String> {
+        let pids: Vec<u32> = item.target.split(',').filter_map(|p| p.parse().ok()).collect();
+        self.processes_fresh = false;
+        actions::kill(&pids)?;
+        let exe = item.keys.first().unwrap_or(&item.name);
+        let count = pids.len();
+        let unit = if count == 1 { "process" } else { "processes" };
+        storage::log(&format!("kill: {exe} {count} {unit}"));
+        Ok(())
+    }
+
     fn item(&self, src: Source, index: usize) -> Option<Item> {
         let c = match src {
             Source::Apps => &self.apps,
@@ -2439,12 +2453,7 @@ impl App {
                         }
                     }
                     Kind::Bookmark => actions::open_url_with(&it.target, &cfg, actions::Browser::from_key(&it.args)),
-                    Kind::Process => {
-                        let pids: Vec<u32> = it.target.split(',').filter_map(|p| p.parse().ok()).collect();
-                        let r = actions::kill(&pids);
-                        self.processes_fresh = false;
-                        r
-                    }
+                    Kind::Process => self.kill_processes(&it),
                     Kind::Setting => {
                         if admin && !it.target.contains(':') {
                             actions::run_as_admin(&it.target, &it.args)
@@ -2816,14 +2825,10 @@ impl App {
                 None => Ok(()),
             },
             MenuAct::ClipDelete(_) | MenuAct::SnapOpen(_) | MenuAct::SnapDelete(_) => Ok(()),
-            MenuAct::Kill => {
-                let r = match &item {
-                    Some(it) => actions::kill(&it.target.split(',').filter_map(|p| p.parse().ok()).collect::<Vec<u32>>()),
-                    None => Ok(()),
-                };
-                self.processes_fresh = false;
-                r
-            }
+            MenuAct::Kill => match &item {
+                Some(it) => self.kill_processes(it),
+                None => Ok(()),
+            },
             MenuAct::ChatGpt => actions::ask_chatgpt(hwnd, self.edit_text().trim(), &cfg),
             MenuAct::Google => actions::google(self.edit_text().trim(), &cfg),
         };
@@ -3654,7 +3659,7 @@ fn cue_for(m: Mode) -> &'static str {
         Mode::App => "Search apps",
         Mode::File => "Search files and folders",
         Mode::Bookmark => "Search bookmarks",
-        Mode::Kill => "Choose a process to end",
+        Mode::Kill => "Choose a running app to end",
         Mode::Wsl => "Search your WSL home",
         Mode::Box => "Search Box",
         Mode::Google => "Search Google",
@@ -4137,6 +4142,7 @@ pub fn run() {
         windows: Catalog::new(vec![]),
         processes: Catalog::new(vec![]),
         processes_fresh: false,
+        process_descriptions: HashMap::new(),
         settings: Catalog::new(builtin::settings_items()),
         system: Catalog::new(builtin::system_items()),
         learn: storage::load_learn(),

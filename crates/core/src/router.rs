@@ -181,6 +181,8 @@ pub enum Sym {
 pub struct Row {
     pub name: String,
     pub sub: String,
+    /// 2行目の太字の範囲. 文字単位で, 終端を含まない.
+    pub sub_bold: Option<(u32, u32)>,
     /// 右端の文字(K9)
     pub tag: &'static str,
     /// 太字にする文字の位置(J7)
@@ -303,6 +305,7 @@ pub(crate) fn catalog_row(src: Source, index: usize, it: &Item) -> Row {
     Row {
         name: it.name.clone(),
         sub: it.sub.clone(),
+        sub_bold: None,
         tag: it.kind.tag(),
         positions: vec![],
         action: if alias_path { Action::Path(it.target.clone()) } else { Action::Item { source: src, index } },
@@ -318,8 +321,12 @@ fn item_row(src: Source, index: usize, it: &Item, hit: &Hit, ctx: &Ctx, query: &
     let key = row.learn_key.as_deref().unwrap_or_default();
     row.score = hit.score + kind_weight(it.kind) + exact_command_bonus(it, query) + ctx.learn.boost(query, key, ctx.now);
     row.positions.clone_from(&hit.positions);
-    // 別名で一致したときは2行目にその語を出す(なぜ出たかがわかるように)
-    if let Some(v) = hit.via.as_ref().filter(|v| !v.eq_ignore_ascii_case(&it.name)) {
+    if it.kind == Kind::Process {
+        if let Some((exe, titles)) = it.keys.split_first() {
+            (row.sub, row.sub_bold) = crate::kill::sub_line(exe, it.data as usize, titles, hit.via.as_deref());
+        }
+    } else if let Some(v) = hit.via.as_ref().filter(|v| !v.eq_ignore_ascii_case(&it.name)) {
+        // 別名で一致したときは2行目にその語を出す(なぜ出たかがわかるように)
         row.sub = if it.sub.is_empty() { v.clone() } else { format!("{} · {}", v, it.sub) };
     }
     row
@@ -341,6 +348,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
             None => Row {
                 name: raw.clone(),
                 sub: "WSL is not available".into(),
+                sub_bold: None,
                 tag: "file",
                 positions: vec![],
                 action: Action::Path(raw),
@@ -353,6 +361,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
         Pasted::Url(url) => Row {
             name: url.clone(),
             sub: "Open in browser".into(),
+            sub_bold: None,
             tag: "url",
             positions: vec![],
             action: Action::OpenUrl(url),
@@ -368,6 +377,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
                 Row {
                     name: if name.is_empty() { local.clone() } else { name.to_string() },
                     sub: parent.to_string(),
+                    sub_bold: None,
                     tag: if is_dir { "folder" } else { "file" },
                     positions: vec![],
                     action: Action::BoxUrl { url, id, folder: is_dir, local: Some(local.clone()) },
@@ -380,6 +390,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
             None => Row {
                 name: format!("Box {} {}", if folder { "folder" } else { "file" }, id),
                 sub: "Not found in Box Drive · Open in browser".into(),
+                sub_bold: None,
                 tag: "url",
                 positions: vec![],
                 action: Action::BoxUrl { url, id, folder, local: None },
@@ -403,6 +414,7 @@ fn path_like_row(full: String, kind: PathKind) -> Row {
     Row {
         name,
         sub,
+        sub_bold: None,
         tag,
         positions: vec![],
         action: Action::Path(full.clone()),
@@ -475,7 +487,7 @@ fn command_with_arg(text: &str, cfg: &Config) -> Option<Row> {
         let cmd = if r.contains("{q}") { r.replace("{q}", rest) } else { format!("{r} {rest}") };
         (Action::Run(cmd), "run", Icon::Kind(Kind::Command))
     };
-    Some(Row { name: rest.to_string(), sub: title, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0 })
+    Some(Row { name: rest.to_string(), sub: title, sub_bold: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0 })
 }
 
 /// URLに入れる文字の変換(英数字と一部の記号以外を%XXにする)
@@ -498,6 +510,7 @@ fn calc_rows(c: &calc::Calc) -> Vec<Row> {
         .map(|r| Row {
             name: r.value.clone(),
             sub: r.note.clone(),
+            sub_bold: None,
             tag: "copy",
             positions: vec![],
             action: Action::Copy(r.copy.clone()),
@@ -522,6 +535,7 @@ pub fn chatgpt_row(text: &str, cfg: &Config) -> Row {
     Row {
         name: text.trim().to_string(),
         sub,
+        sub_bold: None,
         tag: "ChatGPT",
         positions: vec![],
         action: Action::ChatGpt(text.trim().to_string()),
@@ -537,6 +551,7 @@ pub fn google_row(text: &str) -> Row {
     Row {
         name: text.trim().to_string(),
         sub: "Search Google".into(),
+        sub_bold: None,
         tag: "Google",
         positions: vec![],
         action: Action::Google(text.trim().to_string()),
@@ -587,6 +602,7 @@ fn child_rows(raw: &str, ctx: &Ctx) -> Vec<Row> {
             Row {
                 name,
                 sub: parent.clone(),
+                sub_bold: None,
                 tag: if is_dir { "folder" } else { "file" },
                 positions,
                 action: Action::Path(full.clone()),
@@ -641,6 +657,10 @@ pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileH
         return (mode, calc::evaluate(text_trim).map(|c| calc_rows(&c)).unwrap_or_default());
     }
     if text_trim.is_empty() {
+        if mode == Mode::Kill {
+            let rows = ctx.sources.processes.items.iter().enumerate().map(|(i, it)| catalog_row(Source::Processes, i, it)).collect();
+            return (mode, rows);
+        }
         return (mode, vec![]);
     }
     if let Some(words) = help::filter_words(mode, text_trim) {
@@ -719,6 +739,7 @@ pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileH
             rows.push(Row {
                 name: table.name(h.id).to_string(),
                 sub: table.parent_path(h.id),
+                sub_bold: None,
                 tag: kind.tag(),
                 positions: h.positions.clone(),
                 action: Action::File { table: *t, id: h.id },
@@ -783,6 +804,7 @@ mod tests {
         assert_eq!(snap[0].name, "Saved results");
     }
     use crate::builtin;
+    use crate::kill::{self, Proc, WinInfo};
     use std::sync::atomic::AtomicBool;
 
     struct FakeEnv;
@@ -834,12 +856,10 @@ mod tests {
         table.push(Some(docs), "proposal.docx", false, 0);
         table.push(Some(docs), "2024_budget.xlsx", false, 0);
         table.push(Some(docs), "定例会議.xlsx", false, 0);
-        let mut kill = Item::new(Kind::Process, "chrome.exe ×20", "No window", "chrome.exe");
-        kill.data = 1;
         World {
             apps: Catalog::new(apps),
             bms: Catalog::new(vec![Item::new(Kind::Bookmark, "Project board", "Bookmarks bar", "https://example.com/board")]),
-            procs: Catalog::new(vec![kill]),
+            procs: Catalog::new(kill::items(vec![process(5, "chrome.exe", "")], vec![], 0, |_| None)),
             sets: Catalog::new(builtin::settings_items()),
             sys: Catalog::new(builtin::system_items()),
             cmds: Catalog::new(command_items(&cfg)),
@@ -870,6 +890,62 @@ mod tests {
 
     fn names(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    fn process(pid: u32, exe: &str, path: &str) -> Proc {
+        Proc { pid, exe: exe.into(), path: path.into() }
+    }
+
+    fn excel_world() -> World {
+        let mut w = world();
+        let procs = vec![process(5, "EXCEL.EXE", r"C:\EXCEL.EXE"), process(6, "excel.exe", "")];
+        let wins = ["見積.xlsx - Excel", "請求.xlsx - Excel", "明細.xlsx - Excel"]
+            .into_iter().map(|title| WinInfo { pid: 5, title: title.into() }).collect();
+        w.procs = Catalog::new(kill::items(procs, wins, 0, |_| Some("Microsoft Excel".into())));
+        w
+    }
+
+    #[test]
+    fn empty_kill_query_shows_all_process_rows() {
+        let mut w = world();
+        let procs = (0..MAX_ROWS + 10).map(|i| process(5 + i as u32, &format!("app{i:02}.exe"), "")).collect();
+        let wins = vec![WinInfo { pid: 5 + MAX_ROWS as u32, title: "App with window".into() }];
+        w.procs = Catalog::new(kill::items(procs, wins, 0, |_| None));
+        let (mode, rows) = run(&w, "k ");
+        assert_eq!(mode, Mode::Kill);
+        assert_eq!(rows.len(), MAX_ROWS + 10);
+        assert_eq!(rows[0].name, "app50.exe");
+        assert_eq!(rows[1].name, "app00.exe");
+        assert_eq!(rows.last().unwrap().name, "app59.exe");
+        assert_eq!(rows[0].icon, Icon::Kind(Kind::Process));
+    }
+
+    #[test]
+    fn kill_title_match_moves_title_and_marks_it_bold() {
+        let (_, rows) = run(&excel_world(), "k 明細");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Microsoft Excel");
+        assert_eq!(rows[0].sub, "EXCEL.EXE ×2 · 明細.xlsx - Excel, 見積.xlsx - Excel +1");
+        assert_eq!(rows[0].sub_bold, Some((15, 30)));
+        assert_eq!(rows[0].icon, Icon::Path(r"C:\EXCEL.EXE".into()));
+    }
+
+    #[test]
+    fn kill_exe_match_keeps_subtitle() {
+        let w = excel_world();
+        let (_, rows) = run(&w, "k excel.exe");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sub, "EXCEL.EXE ×2 · 見積.xlsx - Excel, 請求.xlsx - Excel +1");
+        assert_eq!(rows[0].sub_bold, None);
+    }
+
+    #[test]
+    fn kill_search_keeps_different_exes_with_the_same_description() {
+        let mut w = world();
+        let procs = vec![process(5, "first.exe", r"C:\first.exe"), process(6, "second.exe", r"C:\second.exe")];
+        w.procs = Catalog::new(kill::items(procs, vec![], 0, |_| Some("Editor".into())));
+        let (_, rows) = run(&w, "k editor");
+        assert_eq!(names(&rows), ["Editor", "Editor"]);
     }
 
     #[test]

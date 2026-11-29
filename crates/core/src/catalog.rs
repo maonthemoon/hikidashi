@@ -61,7 +61,7 @@ pub struct Item {
     pub target: String,
     /// 名前のほかに一致に使う語(exe名, 別名, 日本語の名前など. J6)
     pub keys: Vec<String>,
-    /// 種類ごとの追加の値(窓のハンドル, プロセスID, 引数など)
+    /// 種類ごとの追加の値(窓のハンドル, プロセスの数など)
     pub data: u64,
     pub args: String,
 }
@@ -79,7 +79,8 @@ impl Item {
     /// 学習(B4)に使う, 項目を区別する鍵
     pub fn learn_key(&self) -> String {
         let t = match self.kind {
-            Kind::Window | Kind::Process => self.name.as_str(),
+            Kind::Window => self.name.as_str(),
+            Kind::Process => self.keys.first().map_or(self.name.as_str(), String::as_str),
             _ => self.target.as_str(),
         };
         // ブックマークは, 同じURLでもChromeとEdgeを別のものにする(両方出すため. 2026-11-24)
