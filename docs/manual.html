@@ -1364,7 +1364,7 @@ git clone https://github.com/maonthemoon/hikidashi.git</code></pre>
             </tbody>
           </table>
         </div>
-        <p><code>?</code>だけを打つと, 使えるキーワード(自作のコマンド, 拡張, スクリプトを含む)の一覧が出ます. 選んで<kbd>Enter</kbd>か<kbd>Tab</kbd>を押すと, そのキーワードに入ります. キーワードの行の右端には, 打つキーワードがタグで出ます(<code>cal</code>のあとの印は, 空白を打つという意味です). キーワードのあとには, Windowsの操作, 計算の例, 検索の書き方, キー操作も並び, 右端に種類(<code>system</code>, <code>calc</code>, <code>syntax</code>, <code>key</code>)が出ます. 行の左のアイコンは機能ごとに違います.</p>
+        <p><code>?</code>だけを打つと, 使えるキーワード(自作のコマンド, 拡張, スクリプトを含む)の一覧が出ます. 選んで<kbd>Enter</kbd>か<kbd>Tab</kbd>を押すと, そのキーワードに入ります. キーワードの行の右端には, 打つキーワードがタグで出ます(<code>cal</code>のあとの印は, 空白を打つという意味です. 続けて文字を打たないエイリアスには付きません). キーワードのあとには, Windowsの操作, 計算の例, 検索の書き方, キー操作も並び, 右端に種類(<code>system</code>, <code>calc</code>, <code>syntax</code>, <code>key</code>)が出ます. 行の左のアイコンは機能ごとに違います.</p>
         <p><code>? rf</code>, <code>? 計算</code>, <code>? kind</code>, <code>? ロック</code>のように, <code>?</code>と空白のあとに語を打つと絞れます. 計算の例と検索の書き方は<kbd>Enter</kbd>で入力欄に入り, そのまま数や名前を打ち直せます. キー操作の行は<kbd>Enter</kbd>でこのマニュアルのその説明を開きます. Windowsの操作は<kbd>Enter</kbd>でそのまま実行します.</p>
         <p>入力欄が空のときに<kbd>Backspace</kbd>を押すと, 印が消えて全部を探す状態に戻ります. プロセス, WSL, Boxは, 絞ったときだけ出ます. BoxとWSLはファイルが多く, ふだんの検索に混ぜると一覧が埋まるためです. 文字は<a href="#settings">設定</a>の<code>Keywords</code>で変えられます.</p>
 
@@ -1495,7 +1495,7 @@ git clone https://github.com/maonthemoon/hikidashi.git</code></pre>
         <p><code>w </code>に続けて名前の一部を打つと, WSLのホームのファイルとフォルダーが出ます. 開き方はふだんのファイルと同じです. WSLの一覧は, 初めて<code>w </code>を打ったときと, 前に読んでから5分たっていたときに読み直します. 読んでいる間は一番下に<code>Reading WSL…</code>と出て, 前の一覧で探せます. WSLを使わない日はWSLを起こしません.</p>
 
         <h2 id="kill">プロセスを終わらせる</h2>
-        <p><code>k </code>と打つと, 動いているソフトが1つ1行で出ます. 続けてソフトの名前, exe名, ウィンドウのタイトルの一部を打つと絞れます. <kbd>Enter</kbd>を押すと, そのソフトのプロセスを<strong>確認なしにすぐ全部終わらせます</strong>. 固まったExcelを落とすときなどに使います. 右端の<code>kill</code>がクレイ色なのは, ほかの行と違って開くのではなく終わらせることを示すためです.</p>
+        <p><code>k </code>と打つと, 動いているソフトが1つ1行で出ます. 続けてソフトの名前, exe名, ウィンドウのタイトルの一部を打つと絞れます. <kbd>Enter</kbd>を押すと, そのソフトのプロセスを<strong>確認なしにすぐ全部終わらせます</strong>. ただし<code>k </code>だけを打ったときは, どの行も選ばれていない形で出るので, <kbd>Enter</kbd>を押しても何も終わりません(うっかり終わらせないため). <kbd>↓</kbd>かクリックで行を選んでから押します. 固まったExcelを落とすときなどに使います. 右端の<code>kill</code>がクレイ色なのは, ほかの行と違って開くのではなく終わらせることを示すためです.</p>
         <ul>
           <li>同じexeのプロセスは, ウィンドウのあるなしにかかわらず1行にまとまります. 裏で動いているプロセス(Teamsの裏のプロセスや, ウィンドウを閉じたあとに残った<code>EXCEL.EXE</code>)も一緒に終わります.</li>
           <li>1行目はソフトの名前です. exeに書かれた説明をWindowsの言語で出すので, 日本語のWindowsではメモ帳は<code>メモ帳</code>と出ます. 説明が読めないものはexe名です.</li>
