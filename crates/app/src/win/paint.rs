@@ -300,11 +300,11 @@ fn icon_of(row: &Row) -> (Option<String>, char) {
     }
 }
 
-/// キーワードのタグ(K74): 角の丸い地に`cal`と, 空白を打つ印(`␣`の形を線で描く). 右端を`right`にそろえ, 左端を返す
-fn draw_keyword_chip(hdc: HDC, app: &App, kw: &str, right: i32, y: i32, rh: i32, selected: bool) -> i32 {
+/// キーワードのタグ(K74): 角の丸い地に`cal`と, 空白を打つ印(`␣`の形を線で描く. `space`のときだけ. K85). 右端を`right`にそろえ, 左端を返す
+fn draw_keyword_chip(hdc: HDC, app: &App, kw: &str, space: bool, right: i32, y: i32, rh: i32, selected: bool) -> i32 {
     let d = app.dpi;
     let tw = text_width(hdc, app.fonts.tag, kw);
-    let (gap, mark, padx) = (s(5, d), s(9, d), s(7, d));
+    let (gap, mark, padx) = if space { (s(5, d), s(9, d), s(7, d)) } else { (0, 0, s(7, d)) };
     let cw = padx + tw + gap + mark + padx;
     let ch = s(22, d);
     let top = y + (rh - ch) / 2;
@@ -313,6 +313,9 @@ fn draw_keyword_chip(hdc: HDC, app: &App, kw: &str, right: i32, y: i32, rh: i32,
     round_fill(hdc, &crc, s(6, d), bg);
     let mut trc = RECT { left: crc.left + padx, top: crc.top, right: crc.left + padx + tw, bottom: crc.bottom };
     draw_text(hdc, app.fonts.tag, kw, pal().accent_text, &mut trc, DT_VCENTER | DT_LEFT);
+    if !space {
+        return crc.left;
+    }
     // 空白の印: 下の横線と, 両端の短い縦線
     let (mx, my, t) = (crc.left + padx + tw + gap, crc.top + ch / 2 + s(3, d), s(1, d).max(1));
     let h = s(3, d);
@@ -594,8 +597,8 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
         _ => false,
     };
     // `?`の一覧のキーワードの行は, 種類の代わりにキーワードのタグ(K74)
-    let tx = if let Some(kw) = help::keyword_chip(row) {
-        draw_keyword_chip(hdc, app, kw, w - pad - s(12, d), y, rh, selected)
+    let tx = if let Some((kw, space)) = help::keyword_chip(row) {
+        draw_keyword_chip(hdc, app, kw, space, w - pad - s(12, d), y, rh, selected)
     } else {
         let tag = row.tag;
         let tw = text_width(hdc, app.fonts.tag, tag);

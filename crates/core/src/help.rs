@@ -9,13 +9,14 @@ const COMMAND_ICON: Icon = Icon::Kind(Kind::Command);
 /// 右端をキーワードのタグにする行の種類(K74)
 const KEYWORD_TAGS: [&str; 4] = ["keyword", "command", "extension", "script"];
 
-/// キーワードの行なら, 右端のタグに出すキーワード(`cal`など. 後ろの空白は画面の側で印にする. K74)
-pub fn keyword_chip(row: &Row) -> Option<&str> {
+/// キーワードの行なら, 右端のタグに出すキーワード(`cal`など)と, 後ろに空白を打つか(画面の側で印にする. K74).
+/// `{q}`のないエイリアスは空白を打たずに使うので, 印を付けない(K85)
+pub fn keyword_chip(row: &Row) -> Option<(&str, bool)> {
     if !KEYWORD_TAGS.contains(&row.tag) {
         return None;
     }
     match &row.action {
-        Action::Fill(k) => Some(k.trim_end()).filter(|k| !k.is_empty()),
+        Action::Fill(k) => Some(k.trim_end()).filter(|k| !k.is_empty()).map(|kw| (kw, k.ends_with(' '))),
         _ => None,
     }
 }
@@ -187,6 +188,10 @@ pub fn rows(cfg: &Config, system: &Catalog, plugins: Vec<Entry>, words: &str) ->
         let title = c.title.as_deref().unwrap_or(&c.name);
         let (kind, what) = c.target().unwrap_or((crate::config::CommandKind::Run, ""));
         let mut entry = help_row(&c.name, title, what, "command");
+        if !c.takes_query() {
+            // `{q}`がなければ名前だけで使うので, 空白を足さずに入れる(K85)
+            entry.row.action = Action::Fill(c.name.clone());
+        }
         entry.row.icon = match kind {
             crate::config::CommandKind::Url => Icon::Symbol(Sym::Globe),
             crate::config::CommandKind::Run => COMMAND_ICON,
@@ -347,6 +352,28 @@ mod tests {
         assert_eq!(filter_words(Mode::App, "? rf"), None);
         assert_eq!(build(&cfg, "?rf")[0].action, Action::ChatGpt("?rf".into()));
         assert!(build(&cfg, "a ? rf").is_empty());
+    }
+
+    #[test]
+    fn commands_without_query_have_no_space() {
+        // `{q}`のないエイリアスは名前だけで使うので, 空白を足さず, タグに空白の印を付けない(K85)
+        let cfg = Config::parse(concat!(
+            "[[command]]\nname = 'jira'\nurl = 'https://example.com/{q}'\n",
+            "[[command]]\nname = 'grep'\nrun = 'tool.exe \"{q}\"'\n",
+            "[[command]]\nname = 'mail'\nurl = 'https://mail.example.com/'\n",
+            "[[command]]\nname = 'est'\nfile = 'C:\\\\work\\\\est.xlsx'\n",
+            "[[command]]\nname = 'dl'\nfolder = '%USERPROFILE%\\\\Downloads'\n",
+        )).unwrap();
+        let all = rows(&cfg, &Catalog::new(vec![]), vec![], "");
+        let chip = |name: &str| {
+            let row = all.iter().find(|r| r.name == name).unwrap();
+            (row.action.clone(), keyword_chip(row).map(|(k, s)| (k.to_string(), s)))
+        };
+        assert_eq!(chip("jira"), (Action::Fill("jira ".into()), Some(("jira".into(), true))));
+        assert_eq!(chip("grep"), (Action::Fill("grep ".into()), Some(("grep".into(), true))));
+        assert_eq!(chip("mail"), (Action::Fill("mail".into()), Some(("mail".into(), false))));
+        assert_eq!(chip("est"), (Action::Fill("est".into()), Some(("est".into(), false))));
+        assert_eq!(chip("dl"), (Action::Fill("dl".into()), Some(("dl".into(), false))));
     }
 
     #[test]

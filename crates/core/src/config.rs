@@ -314,6 +314,11 @@ impl Command {
             .into_iter()
             .find_map(|(k, v)| v.as_deref().filter(|s| !s.trim().is_empty()).map(|v| (k, v)))
     }
+
+    /// 名前の後ろに文字を取るか(`url`か`run`に`{q}`がある. K85)
+    pub fn takes_query(&self) -> bool {
+        [&self.url, &self.run].into_iter().any(|v| v.as_deref().is_some_and(|s| s.contains("{q}")))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

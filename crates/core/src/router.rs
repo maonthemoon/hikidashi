@@ -765,11 +765,11 @@ mod tests {
         assert_eq!(rows[0].sub, "Search only apps");
         assert_eq!(rows[0].action, Action::Fill("a ".into()));
         // キーワードは右端のタグ(K74)
-        assert_eq!(help::keyword_chip(&rows[0]), Some("a"));
+        assert_eq!(help::keyword_chip(&rows[0]), Some(("a", true)));
         assert_eq!(rows[0].icon, Icon::Symbol(Sym::Apps));
         // 空にしたキーワード(WSL)は出さない
         assert!(!rows.iter().any(|r| r.name == "WSL"));
-        assert!(rows.iter().any(|r| r.name == "Saved results" && help::keyword_chip(r) == Some("snap")));
+        assert!(rows.iter().any(|r| r.name == "Saved results" && help::keyword_chip(r) == Some(("snap", true))));
         let lock = rows.iter().find(|r| r.name == "Lock").unwrap();
         assert_eq!((lock.tag, lock.icon.clone(), help::keyword_chip(lock)), ("system", Icon::Symbol(Sym::Lock), None));
         let key = rows.iter().find(|r| r.tag == "key").unwrap();
@@ -777,7 +777,7 @@ mod tests {
         let last = rows.iter().take_while(|r| matches!(r.tag, "keyword" | "command")).last().unwrap();
         assert_eq!((last.name.as_str(), last.tag), ("jira", "command"));
         assert_eq!(last.action, Action::Fill("jira ".into()));
-        assert_eq!((help::keyword_chip(last), last.icon.clone()), (Some("jira"), Icon::Symbol(Sym::Globe)));
+        assert_eq!((help::keyword_chip(last), last.icon.clone()), (Some(("jira", true)), Icon::Symbol(Sym::Globe)));
         // キーワードで絞れる
         let snap = help::rows(&cfg, &Catalog::new(vec![]), vec![], "snap");
         assert_eq!(snap[0].name, "Saved results");
