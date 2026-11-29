@@ -246,8 +246,8 @@ pub struct App {
     /// `run`のスクリプトの仕事の番号と結果. 結果の行を出している間はtrue
     script_job: u64,
     script_view: bool,
-    /// 空の入力の「最近のもの」を出している(↓かクリックで選ぶまで, 何も選ばれていない形)
-    recent_view: bool,
+    /// ↓かクリックで選ぶまで, 何も選ばれていない形にする. 空の入力の「最近のもの」と, `k `だけのkillの一覧(K87. `Enter`でうっかり終わらせない)
+    unpicked_view: bool,
     script_all: String,
     script_result: Arc<std::sync::Mutex<Option<(u64, RunOutcome)>>>,
     /// JavaScriptの拡張
@@ -453,7 +453,7 @@ impl App {
         self.menu = None;
         self.confirm = None;
         self.script_view = false;
-        self.recent_view = false;
+        self.unpicked_view = false;
         self.ext.begin_refresh();
         let input = self.input();
         let text = self.edit_text();
@@ -477,6 +477,10 @@ impl App {
             let wins = winlist::windows(self.hwnd.0 as isize);
             self.processes = Catalog::new(winlist::process_items(&wins, &mut self.process_descriptions));
             self.processes_fresh = true;
+        }
+        // `k `だけのときは先頭を選ばない. `Enter`では何も終わらせず, ↓かクリックで選んでから終わらせる(K87)
+        if self.mode == Mode::Kill && text.trim().is_empty() {
+            self.unpicked_view = true;
         }
         let quick = self.build_rows(&input, &[], &[], None);
         let qlen = text.trim().chars().count();
@@ -543,7 +547,7 @@ impl App {
             if !self.config.search.recent {
                 return None;
             }
-            self.recent_view = true;
+            self.unpicked_view = true;
             return Some(self.with_ctx(&[], |ctx| hikidashi_core::recent::rows(ctx)));
         }
         let Some((i, rest)) = cscripts::list_target(&self.scripts, text) else { return self.ext_rows(text) };
@@ -1253,7 +1257,7 @@ impl App {
 
     /// 最近のものを出していて, まだ何も選んでいない
     pub fn nothing_selected(&self) -> bool {
-        self.recent_view && !self.user_moved && self.menu.is_none()
+        self.unpicked_view && !self.user_moved && self.menu.is_none()
     }
 
     fn move_sel(&mut self, delta: i32) {
@@ -4125,7 +4129,7 @@ pub fn run() {
         lists: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         script_job: 0,
         script_view: false,
-        recent_view: false,
+        unpicked_view: false,
         script_all: String::new(),
         script_result: Arc::new(std::sync::Mutex::new(None)),
         ext: ext::Ext::new(),
