@@ -41,6 +41,7 @@ impl Entry {
                 warn: false,
                 icon,
                 score: 0,
+                parts: Default::default(),
             },
             alias: alias.to_string(),
         }

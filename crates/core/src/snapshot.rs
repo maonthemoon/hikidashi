@@ -127,6 +127,7 @@ pub fn rows(s: &Snapshots, query: &str, now: u64, tz: i64) -> Vec<Row> {
             warn: false,
             icon: Icon::Calc,
             score: 0,
+            parts: Default::default(),
         }];
     }
     s.filter(query)
@@ -146,6 +147,7 @@ pub fn rows(s: &Snapshots, query: &str, now: u64, tz: i64) -> Vec<Row> {
                 warn: false,
                 icon: Icon::Calc,
                 score: 0,
+                parts: Default::default(),
             }
         })
         .collect()
@@ -183,6 +185,7 @@ pub fn view_rows(e: &Snapshot) -> Vec<Row> {
             warn: false,
             icon: Icon::Calc,
             score: 0,
+            parts: Default::default(),
         })
         .collect()
 }

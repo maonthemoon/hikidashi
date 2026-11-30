@@ -10,6 +10,7 @@ use crate::learn::Learn;
 use crate::pathlike::{self, Pasted};
 use crate::search::Prepared;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// 窓に一度に見える行の数(A4)
 pub const VISIBLE_ROWS: usize = 8;
@@ -76,6 +77,27 @@ pub fn parse<'a>(input: &'a str, prefixes: &[(String, Mode)]) -> (Mode, &'a str)
         }
     }
     (Mode::All, input)
+}
+
+/// ファイルを探す索引
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileScope {
+    User,
+    Box,
+    Wsl,
+}
+
+/// `input`は接頭辞も含む入力, `text`は検索に使う文字.
+pub fn file_scope(mode: Mode, input: &str, text: &str) -> Option<FileScope> {
+    let text = text.trim();
+    let len = text.chars().count();
+    match mode {
+        Mode::All if (len >= 2 || FileQuery::parse(text).is_structured()) && pathlike::detect(input).is_none() => Some(FileScope::User),
+        Mode::File if len >= 1 => Some(FileScope::User),
+        Mode::Box if len >= 1 => Some(FileScope::Box),
+        Mode::Wsl if len >= 1 => Some(FileScope::Wsl),
+        _ => None,
+    }
 }
 
 /// 行の元になった一覧
@@ -180,6 +202,27 @@ pub enum Sym {
     Extension,
 }
 
+/// 検索結果の点数の内訳
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScoreParts {
+    pub matched: i32,
+    pub kind: i32,
+    pub exact: i32,
+    pub learn: i32,
+}
+
+impl ScoreParts {
+    fn total(self) -> i32 {
+        self.matched + self.kind + self.exact + self.learn
+    }
+}
+
+impl fmt::Display for ScoreParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "match {}, kind {}, exact {}, learn {}", self.matched, self.kind, self.exact, self.learn)
+    }
+}
+
 /// 一覧の1行
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -198,6 +241,7 @@ pub struct Row {
     pub warn: bool,
     pub icon: Icon,
     pub score: i32,
+    pub parts: ScoreParts,
 }
 
 /// パスがあるかどうか
@@ -321,13 +365,20 @@ pub(crate) fn catalog_row(src: Source, index: usize, it: &Item) -> Row {
         warn: it.kind == Kind::Process,
         icon: item_icon(it),
         score: 0,
+        parts: Default::default(),
     }
 }
 
 fn item_row(src: Source, index: usize, it: &Item, hit: &Hit, ctx: &Ctx, query: &str) -> Row {
     let mut row = catalog_row(src, index, it);
     let key = row.learn_key.as_deref().unwrap_or_default();
-    row.score = hit.score + kind_weight(it.kind) + exact_command_bonus(it, query) + ctx.learn.boost(query, key, ctx.now);
+    row.parts = ScoreParts {
+        matched: hit.score,
+        kind: kind_weight(it.kind),
+        exact: exact_command_bonus(it, query),
+        learn: ctx.learn.boost(query, key, ctx.now),
+    };
+    row.score = row.parts.total();
     row.positions.clone_from(&hit.positions);
     if it.kind == Kind::Process {
         if crate::kill::ExplorerAction::from_target(&it.target).is_none() {
@@ -366,6 +417,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
                 warn: false,
                 icon: Icon::Kind(Kind::File),
                 score: 0,
+                parts: Default::default(),
             },
         },
         Pasted::Url(url) => Row {
@@ -379,6 +431,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
             warn: false,
             icon: Icon::Web,
             score: 0,
+            parts: Default::default(),
         },
         Pasted::BoxUrl { url, id, folder } => match ctx.env.box_path(&id, folder) {
             // Box Driveの手元のファイルに引けたら, 普通のファイルと同じ見た目にする(Enterで既定のアプリ)
@@ -395,6 +448,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
                     warn: false,
                     icon: if is_dir { Icon::Kind(Kind::Folder) } else { Icon::Path(local) },
                     score: 0,
+                    parts: Default::default(),
                 }
             }
             None => Row {
@@ -408,6 +462,7 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
                 warn: false,
                 icon: Icon::Web,
                 score: 0,
+                parts: Default::default(),
             },
         },
     }
@@ -432,6 +487,7 @@ fn path_like_row(full: String, kind: PathKind) -> Row {
         warn: false,
         icon: if kind == PathKind::Dir { Icon::Kind(Kind::Folder) } else { Icon::Path(full) },
         score: 0,
+        parts: Default::default(),
     }
 }
 
@@ -497,7 +553,7 @@ fn command_with_arg(text: &str, cfg: &Config) -> Option<Row> {
         let cmd = if c.takes_query() { config::fill_query(&r, rest) } else { format!("{r} {rest}") };
         (Action::Run(cmd), "run", Icon::Kind(Kind::Command))
     };
-    Some(Row { name: rest.to_string(), sub: title, sub_bold: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0 })
+    Some(Row { name: rest.to_string(), sub: title, sub_bold: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0, parts: Default::default() })
 }
 
 /// `{q}`のある自作コマンドの行は, 名前の後ろの文字がないと開かない(K92).
@@ -546,6 +602,7 @@ fn calc_rows(c: &calc::Calc) -> Vec<Row> {
             warn: false,
             icon: Icon::Calc,
             score: 0,
+            parts: Default::default(),
         })
         .collect()
 }
@@ -571,6 +628,7 @@ pub fn chatgpt_row(text: &str, cfg: &Config) -> Row {
         warn: false,
         icon: Icon::ChatGpt,
         score: 0,
+        parts: Default::default(),
     }
 }
 
@@ -587,6 +645,7 @@ pub fn google_row(text: &str) -> Row {
         warn: false,
         icon: Icon::Google,
         score: 0,
+        parts: Default::default(),
     }
 }
 
@@ -638,6 +697,7 @@ fn child_rows(raw: &str, ctx: &Ctx) -> Vec<Row> {
                 warn: false,
                 icon: if is_dir { Icon::Kind(Kind::Folder) } else { Icon::Path(full) },
                 score: 0,
+                parts: Default::default(),
             }
         })
         .collect()
@@ -768,7 +828,7 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
             rows.push(item_row(s, h.index, &cat.items[h.index], &h, ctx, text_trim));
         }
     }
-    // どの索引を渡すかは画面の側で選ぶ(Boxの索引は`Mode::Box`のときだけ. K20)
+    // `file_scope`で選んだ索引の検索結果を画面の側から受け取る.
     if matches!(mode, Mode::All | Mode::File | Mode::Box | Mode::Wsl) {
         // アプリとして出したショートカット(デスクトップのものなど. K30)は, ファイルの行には出さない
         let app_paths: std::collections::HashSet<String> = rows
@@ -785,7 +845,12 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
             let is_dir = table.is_dir(h.id);
             let kind = if is_dir { Kind::Folder } else { Kind::File };
             let key = format!("path:{}", path.to_lowercase());
-            let score = h.score + kind_weight(kind) + ctx.learn.boost(text_trim, &key, ctx.now);
+            let parts = ScoreParts {
+                matched: h.score,
+                kind: kind_weight(kind),
+                exact: 0,
+                learn: ctx.learn.boost(text_trim, &key, ctx.now),
+            };
             rows.push(Row {
                 name: table.name(h.id).to_string(),
                 sub: table.parent_path(h.id),
@@ -796,7 +861,8 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
                 learn_key: Some(key),
                 warn: false,
                 icon: if is_dir { Icon::Kind(Kind::Folder) } else { Icon::Path(path) },
-                score,
+                score: parts.total(),
+                parts,
             });
         }
     }
@@ -1108,6 +1174,26 @@ mod tests {
         assert_eq!(parse("bxreport", &p), (Mode::All, "bxreport"));
         assert_eq!(parse("会議", &p), (Mode::All, "会議"));
         assert_eq!(parse("é x", &p), (Mode::All, "é x"));
+    }
+
+    #[test]
+    fn file_scope_selects_the_index_from_mode_and_input() {
+        let prefixes = Config::default().prefixes();
+        for (input, expected) in [
+            ("b", None),
+            (" 見 ", None),
+            ("b0", Some(FileScope::User)),
+            ("kind:pdf", Some(FileScope::User)),
+            (r"C:\work\", None),
+            ("f b", Some(FileScope::User)),
+            ("f  ", None),
+            ("bx 見積", Some(FileScope::Box)),
+            ("w a", Some(FileScope::Wsl)),
+            ("= 1+2", None),
+        ] {
+            let (mode, text) = parse(input, &prefixes);
+            assert_eq!(file_scope(mode, input, text), expected, "{input}");
+        }
     }
 
     #[test]
@@ -1428,6 +1514,57 @@ mod tests {
         w.learn.record("no", other.learn_key.as_ref().unwrap(), 0);
         let (_, rows) = run(&w, "no");
         assert_eq!(rows[0].name, other.name);
+    }
+
+    #[test]
+    fn item_score_parts_include_exact_command_and_learning() {
+        let mut w = world();
+        let key = w.cmds.items.iter().find(|it| it.name == "Open dotfile").unwrap().learn_key();
+        w.learn.record("dot", &key, 0);
+
+        let (_, rows) = run(&w, "dot");
+        let row = &rows[0];
+        assert_eq!(row.name, "Open dotfile");
+        let ScoreParts { matched, kind, exact, learn } = row.parts;
+        assert!(matched > 0);
+        assert_eq!(kind, 6);
+        assert_eq!(exact, 200);
+        assert_eq!(learn, w.learn.boost("dot", &key, 0));
+        assert_eq!(row.score, matched + kind + exact + learn);
+    }
+
+    #[test]
+    fn indexed_folder_score_parts_include_kind_and_learning() {
+        let mut w = world();
+        let key = r"path:c:\users\me\documents";
+        w.learn.record("doc", key, 0);
+
+        let (_, rows) = run(&w, "f doc");
+        let row = &rows[0];
+        assert!(matches!(row.action, Action::File { .. }));
+        assert_eq!(row.name, "Documents");
+        let ScoreParts { matched, kind, exact, learn } = row.parts;
+        assert!(matched > 0);
+        assert_eq!(kind, 2);
+        assert_eq!(exact, 0);
+        assert_eq!(learn, w.learn.boost("doc", key, 0));
+        assert_eq!(row.score, matched + kind + exact + learn);
+    }
+
+    #[test]
+    fn unscored_rows_have_zero_parts() {
+        let w = world();
+        for input in ["= 1+2", "c hello", r"C:\work\"] {
+            let (_, rows) = run(&w, input);
+            assert!(!rows.is_empty(), "{input}");
+            assert!(rows.iter().all(|row| row.score == 0 && row.parts == ScoreParts::default()), "{input}");
+        }
+    }
+
+    #[test]
+    fn score_parts_display_uses_log_format() {
+        let parts = ScoreParts { matched: 126, kind: 2, exact: 0, learn: 0 };
+        assert_eq!(parts.to_string(), "match 126, kind 2, exact 0, learn 0");
     }
 
     #[test]

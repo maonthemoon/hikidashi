@@ -55,6 +55,7 @@ fn rows_from(learn: &Learn, ctx: &Ctx, limit: usize) -> Vec<Row> {
                 warn: false,
                 icon: item_icon(it),
                 score: 0,
+                parts: Default::default(),
             });
         } else if let Some(lower) = key.strip_prefix("path:") {
             let Some((full, is_dir)) = ctx.env.resolve_path(lower) else { continue };
@@ -71,6 +72,7 @@ fn rows_from(learn: &Learn, ctx: &Ctx, limit: usize) -> Vec<Row> {
                 warn: false,
                 icon: if is_dir { Icon::Kind(Kind::Folder) } else { Icon::Path(full) },
                 score: 0,
+                parts: Default::default(),
             });
         }
     }

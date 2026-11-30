@@ -47,7 +47,7 @@ use hikidashi_core::learn::{History, Learn};
 use hikidashi_core::migemo::Dict;
 use hikidashi_core::modering::{self, RingKeyAction, RingKind};
 use hikidashi_core::pathlike;
-use hikidashi_core::router::{self, Action, Ctx, Env, Mode, PathKind, Row, Source, Sources};
+use hikidashi_core::router::{self, Action, Ctx, Env, FileScope, Mode, PathKind, Row, Source, Sources};
 use hikidashi_core::search::Prepared;
 use indexer::Shared;
 use searcher::{Job, Searcher};
@@ -510,23 +510,15 @@ impl App {
             self.unpicked_view = true;
         }
         let quick = self.build_rows(query, &[], &[], None);
-        let qlen = text.trim().chars().count();
-        let filtered = hikidashi_core::files::FileQuery::parse(text.trim()).is_structured();
-        let want_files = match self.mode {
-            Mode::All => (qlen >= 2 || filtered) && pathlike::detect(&input).is_none(),
-            Mode::File | Mode::Box | Mode::Wsl => qlen >= 1,
-            _ => false,
-        };
         // WSLは`w `のときと, WSLのパスを貼ったのにWSLのホームがまだ分からないときに読んでもらう(K24)
         if self.mode == Mode::Wsl || (matches!(pathlike::detect(&input), Some(pathlike::Pasted::WslPath(_))) && self.wsl_root().is_none()) {
             self.shared.request_wsl();
         }
-        if want_files {
-            // Boxは`bx `, WSLは`w `のときだけ探す(K20, K24)
-            let slot = match self.mode {
-                Mode::Box => indexer::SLOT_BOX,
-                Mode::Wsl => indexer::SLOT_WSL,
-                _ => indexer::SLOT_USER,
+        if let Some(scope) = router::file_scope(self.mode, &input, &text) {
+            let slot = match scope {
+                FileScope::User => indexer::SLOT_USER,
+                FileScope::Box => indexer::SLOT_BOX,
+                FileScope::Wsl => indexer::SLOT_WSL,
             };
             let tables = self.shared.snapshot_slot(slot);
             if !tables.is_empty() {
@@ -1079,6 +1071,7 @@ impl App {
                 warn: false,
                 icon: router::Icon::Calc,
                 score: 0,
+                parts: Default::default(),
             })
             .collect()
     }
