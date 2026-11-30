@@ -2723,7 +2723,7 @@ impl App {
             }
             Action::BoxUrl { url, .. } => actions::open_url(url, &cfg),
             Action::Copy(s) | Action::ScriptLine(s) => actions::copy_text(hwnd, s),
-            Action::Clip(_) | Action::SnapOpen(_) | Action::ScriptRun { .. } | Action::Fill(_) | Action::Manual(_) => Ok(()),
+            Action::Clip(_) | Action::SnapOpen(_) | Action::ScriptRun { .. } | Action::Fill(_) | Action::Manual(_) | Action::Alias { .. } => Ok(()),
             Action::Appointment { entry_id, .. } => {
                 outlook::open(entry_id);
                 Ok(())
@@ -3025,7 +3025,7 @@ impl App {
                 Some(e) => clipboard::set_kind(hwnd, &e.kind),
                 None => Ok(()),
             },
-            MenuAct::ClipDelete(_) | MenuAct::SnapOpen(_) | MenuAct::SnapDelete(_) => Ok(()),
+            MenuAct::ClipDelete(_) | MenuAct::SnapOpen(_) | MenuAct::SnapDelete(_) | MenuAct::EditAliases => Ok(()),
             MenuAct::Kill => match &item {
                 Some(it) => self.kill_processes(it),
                 None => Ok(()),
