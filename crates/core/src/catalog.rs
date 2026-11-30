@@ -1,8 +1,11 @@
 //! 数の少ない一覧(アプリ, ブックマーク, 窓, プロセス, 設定のページ, Windowsの操作, 自作コマンド).
 //! ファイルは数十万件になるので`files`で別に持つ.
 
-use crate::fuzzy::{self, lower_str};
-use crate::search::{match_name, Prepared, TopK};
+use crate::fuzzy::{self, lower_str, MatchTier};
+use crate::search::{match_name, match_rank, Prepared, TopK};
+
+/// アプリ名の先頭に一致したら, ファイルの種類の加点より大きい点を足す.
+const BONUS_APP_NAME_PREFIX: i32 = 16;
 
 /// 項目の種類. 右端に出す文字(K9)もここで決める.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,13 +22,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// 種類ごとの小さな加点. 同じくらい一致したら, アプリ > フォルダー > ファイル > 設定の順にする.
+    /// 種類ごとの小さな加点. 同じくらい一致したら, ファイル > ブックマーク > フォルダー > アプリの順にする(K96).
     pub(crate) fn search_weight(self) -> i32 {
         match self {
-            Kind::App => 12,
+            Kind::File => 12,
+            Kind::Bookmark => 8,
             Kind::Command => 6,
-            Kind::Folder => 2,
-            Kind::Bookmark | Kind::File | Kind::Window | Kind::Process => 0,
+            Kind::Folder => 3,
+            Kind::App | Kind::Window | Kind::Process => 0,
             Kind::Setting | Kind::System => -6,
         }
     }
@@ -107,6 +111,7 @@ impl Item {
 pub struct Hit {
     pub index: usize,
     pub score: i32,
+    pub(crate) tier: MatchTier,
     pub positions: Vec<u32>,
     /// 別名などで一致したとき, その語
     pub via: Option<String>,
@@ -164,22 +169,23 @@ impl Catalog {
             }
             let mut best: Option<Hit> = None;
             if let Some(m) = match_name(p, &it.name, &pp.lower, pp.ascii) {
-                let score = fuzzy::rank_score(&m, &it.name);
-                best = Some(Hit { index: i, score, positions: m.positions, via: None });
+                let app_prefix = it.kind == Kind::App && m.tier == MatchTier::Direct && p.matches_prefix(&pp.lower);
+                let score = fuzzy::rank_score(&m, &it.name) + if app_prefix { BONUS_APP_NAME_PREFIX } else { 0 };
+                best = Some(Hit { index: i, score, tier: m.tier, positions: m.positions, via: None });
             }
             for (key, (kl, ka)) in it.keys.iter().zip(&pp.keys) {
                 if let Some(m) = match_name(p, key, kl, *ka) {
                     // 別名は名前より少しだけ下げる. ただし別名にちょうど一致したら上げる(`calc`で電卓)
                     let exact = kl.as_str() == p.text.trim().to_lowercase();
                     let score = fuzzy::rank_score(&m, key) - 4 + if exact { 40 } else { 0 };
-                    if best.as_ref().map_or(true, |b| score > b.score) {
-                        best = Some(Hit { index: i, score, positions: vec![], via: Some(key.clone()) });
+                    if best.as_ref().map_or(true, |b| (m.tier, score) > (b.tier, b.score)) {
+                        best = Some(Hit { index: i, score, tier: m.tier, positions: vec![], via: Some(key.clone()) });
                     }
                 }
             }
             if let Some(h) = best {
                 let learned = learn(it);
-                top.push(h.score + learned, (h, learned));
+                top.push(match_rank(h.tier, h.score + learned, learned), (h, learned));
             }
         }
         top.into_sorted().into_iter().map(|(_, h)| h).collect()
@@ -224,5 +230,11 @@ mod tests {
         let h = c.search(&p, 8, |it| it.kind == Kind::Bookmark);
         assert_eq!(h.len(), 1);
         assert_eq!(c.items[h[0].index].name, "Project board");
+    }
+
+    #[test]
+    fn kind_weights_prefer_files_then_bookmarks_then_folders_then_apps() {
+        let weights = [Kind::File, Kind::Bookmark, Kind::Folder, Kind::App].map(Kind::search_weight);
+        assert!(weights.windows(2).all(|pair| pair[0] > pair[1]), "{weights:?}");
     }
 }

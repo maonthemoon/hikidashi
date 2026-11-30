@@ -396,6 +396,7 @@ impl Expr<Term> {
                             Matched::Name(total) => {
                                 total.score = total.score.saturating_add(m.score);
                                 total.positions.extend(m.positions);
+                                total.tier = total.tier.min(m.tier);
                             }
                         }
                     }
@@ -411,7 +412,7 @@ impl Expr<Term> {
                 for expr in exprs {
                     match expr.evaluate(term_match) {
                         Some(Matched::Name(m)) => {
-                            if !matches!(&best, Some(Matched::Name(prev)) if prev.score >= m.score) {
+                            if !matches!(&best, Some(Matched::Name(prev)) if (prev.tier, prev.score) >= (m.tier, m.score)) {
                                 best = Some(Matched::Name(m));
                             }
                         }

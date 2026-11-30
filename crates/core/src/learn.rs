@@ -8,7 +8,7 @@ pub const BOOST_EXACT: i32 = 10_000;
 const BOOST_PREFIX: i32 = BOOST_EXACT - 1_000;
 /// よく使う・最近使ったものの加点の上限. 名前の先頭の一致には勝たない大きさ(B4).
 pub const BOOST_MAX_USAGE: i32 = 40;
-const BOOST_PREFIX_MIN: i32 = BOOST_PREFIX - 1_000;
+pub(crate) const BOOST_PREFIX_MIN: i32 = BOOST_PREFIX - 1_000;
 const BOOST_PREFIX_STEP: i32 = BOOST_MAX_USAGE + 1;
 const MAX_PREFIX_STEPS: usize = ((BOOST_PREFIX - BOOST_PREFIX_MIN) / BOOST_PREFIX_STEP) as usize;
 /// 1つの入力について覚える項目の数

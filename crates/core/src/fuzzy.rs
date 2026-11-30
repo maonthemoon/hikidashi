@@ -18,11 +18,20 @@ const GAP_EXT: i32 = -1;
 const MAX_LEN: usize = 256;
 const NEG: i32 = i32::MIN / 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MatchTier {
+    Filter,
+    Scattered,
+    Expanded,
+    Direct,
+}
+
 /// 一致の結果. `positions`は名前の中の文字の位置(charの番号). 太字(J7)に使う.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     pub score: i32,
     pub positions: Vec<u32>,
+    pub(crate) tier: MatchTier,
 }
 
 /// 小文字にした1文字. 英字以外もUnicodeの小文字にする.
@@ -97,8 +106,10 @@ fn bonus_at(orig: &[char], j: usize) -> i32 {
     if j == 0 {
         return BONUS_PREFIX;
     }
-    let a = orig[j - 1];
-    let b = orig[j];
+    boundary_bonus(orig[j - 1], orig[j])
+}
+
+fn boundary_bonus(a: char, b: char) -> i32 {
     if is_sep(a) {
         BONUS_WORD
     } else if a.is_lowercase() && b.is_uppercase() {
@@ -113,21 +124,42 @@ fn bonus_at(orig: &[char], j: usize) -> i32 {
     }
 }
 
+fn position_penalty(start: usize) -> i32 {
+    start.min(8) as i32
+}
+
+pub(crate) fn contiguous_start_bonus(name: &str, start: usize) -> i32 {
+    if start == 0 {
+        return BONUS_PREFIX;
+    }
+    let mut chars = name.chars();
+    let prev = chars.nth(start - 1).unwrap();
+    boundary_bonus(prev, chars.next().unwrap()) - position_penalty(start)
+}
+
+pub(crate) fn contiguous_base(len: usize) -> i32 {
+    len as i32 * (BASE + BONUS_CONSEC) - BONUS_CONSEC
+}
+
 /// 引用符で囲んだ語は, 空白も含めて連続して一致する範囲を返す.
 pub(crate) fn match_contiguous(text: &str, name: &str, lower: &str) -> Option<Match> {
     let offset = lower.find(text)?;
     let start = lower[..offset].chars().count();
     let len = text.chars().count();
     let original: Vec<char> = name.chars().take(start + 1).collect();
-    let score = len as i32 * BASE + (len as i32 - 1) * BONUS_CONSEC + bonus_at(&original, start);
-    Some(Match { score, positions: (start as u32..(start + len) as u32).collect() })
+    let score = contiguous_base(len) + bonus_at(&original, start);
+    Some(Match { score, positions: (start as u32..(start + len) as u32).collect(), tier: MatchTier::Direct })
 }
 
 /// 名前`name`に検索語`query`(prepare_query済み)が一致すれば点数と位置を返す.
 /// `lower`は`lower_str(name)`(呼ぶ側で覚えておけば毎回作らずに済む).
 pub fn score(query: &[char], name: &str, lower: &str) -> Option<Match> {
+    score_with_spaces(query, None, name, lower)
+}
+
+pub(crate) fn score_with_spaces(query: &[char], spaced: Option<&[char]>, name: &str, lower: &str) -> Option<Match> {
     if query.is_empty() {
-        return Some(Match { score: 0, positions: vec![] });
+        return Some(Match { score: 0, positions: vec![], tier: MatchTier::Direct });
     }
     if !is_subsequence(query, lower) {
         return None;
@@ -141,6 +173,13 @@ pub fn score(query: &[char], name: &str, lower: &str) -> Option<Match> {
     }
     let bonus: Vec<i32> = (0..n).map(|j| bonus_at(&orig, j)).collect();
 
+    // 連続して一致できるときは, 連続した位置の中から今までの加点で選ぶ.
+    if let Some(matched) = spaced.and_then(|q| best_contiguous(q, &low[..n], &bonus))
+        .or_else(|| best_contiguous(query, &low[..n], &bonus))
+    {
+        return Some(matched);
+    }
+
     // prev[j]: 1つ前の検索文字を名前のjで一致させたときの最高点
     let mut prev = vec![NEG; n];
     let mut cur = vec![NEG; n];
@@ -150,7 +189,7 @@ pub fn score(query: &[char], name: &str, lower: &str) -> Option<Match> {
     for j in 0..n {
         if low[j] == query[0] {
             // 後ろで始まるほど少し減点(同じ条件なら前で一致した方が上)
-            prev[j] = BASE + bonus[j] - (j as i32).min(8);
+            prev[j] = BASE + bonus[j] - position_penalty(j);
         }
     }
     for i in 1..m {
@@ -194,7 +233,19 @@ pub fn score(query: &[char], name: &str, lower: &str) -> Option<Match> {
             j = from[i * n + j] as usize;
         }
     }
-    Some(Match { score: best, positions })
+    Some(Match { score: best, positions, tier: MatchTier::Scattered })
+}
+
+fn best_contiguous(query: &[char], low: &[char], bonus: &[i32]) -> Option<Match> {
+    let len = query.len();
+    let (start, score) = low.windows(len).enumerate()
+        .filter(|(_, window)| *window == query)
+        .map(|(start, _)| {
+            let score = contiguous_base(len) + bonus[start..start + len].iter().sum::<i32>() - position_penalty(start);
+            (start, score)
+        })
+        .max_by_key(|&(start, score)| (score, std::cmp::Reverse(start)))?;
+    Some(Match { score, positions: (start as u32..(start + len) as u32).collect(), tier: MatchTier::Direct })
 }
 
 /// 並べるときの点数: 一致の点数から名前の長さを引く(同じ一致なら短い名前が上).

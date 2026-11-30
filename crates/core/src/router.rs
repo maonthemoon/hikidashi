@@ -5,10 +5,11 @@ use crate::calc;
 use crate::catalog::{Catalog, Hit, Item, Kind};
 use crate::config::{self, CommandKind, Config};
 use crate::files::{path_key, FileHit, FileQuery, FileTable};
+use crate::fuzzy::MatchTier;
 use crate::help;
 use crate::learn::Learn;
 use crate::pathlike::{self, Pasted};
-use crate::search::Prepared;
+use crate::search::{match_rank, Prepared};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -786,7 +787,7 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
             return out;
         }
     }
-    let mut rows: Vec<Row> = Vec::new();
+    let mut ranked = Vec::new();
     let mut head: Vec<Row> = Vec::new();
     // 絞り込みや式はファイルの索引にかける.
     let (filtered, implicit_and_only) = if matches!(mode, Mode::All | Mode::File | Mode::Box | Mode::Wsl) {
@@ -817,14 +818,18 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
     for &s in sources {
         let cat = ctx.sources.get(s);
         for (h, learned) in cat.search_with_learning(prep, MAX_ROWS, |_| true, learn) {
-            rows.push(item_row(s, &cat.items[h.index], &h, learned, text_trim));
+            let row = item_row(s, &cat.items[h.index], &h, learned, text_trim);
+            // 空白を含む名前でも, コマンド全体に一致したらそのままの一致として扱う.
+            let tier = if row.parts.exact > 0 { MatchTier::Direct } else { h.tier };
+            ranked.push((match_rank(tier, row.score, learned), row));
         }
     }
     // `file_scope`で選んだ索引の検索結果を画面の側から受け取る.
     if matches!(mode, Mode::All | Mode::File | Mode::Box | Mode::Wsl) {
         // アプリとして出したショートカット(デスクトップのものなど. K30)は, ファイルの行には出さない
-        let app_paths: std::collections::HashSet<String> = rows
+        let app_paths: std::collections::HashSet<String> = ranked
             .iter()
+            .map(|(_, row)| row)
             .filter(|r| r.tag == "app")
             .filter_map(|r| if let Icon::Path(p) = &r.icon { Some(p.to_lowercase()) } else { None })
             .collect();
@@ -842,7 +847,7 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
                 exact: 0,
                 learn: h.learn,
             };
-            rows.push(Row {
+            let row = Row {
                 name: table.name(h.id).to_string(),
                 sub: table.parent_path(h.id),
                 sub_bold: None,
@@ -854,13 +859,16 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
                 icon: if kind == Kind::Folder { Icon::Kind(Kind::Folder) } else { Icon::Path(path) },
                 score: parts.total(),
                 parts,
-            });
+            };
+            ranked.push((match_rank(h.tier, row.score, h.learn), row));
         }
     }
-    rows.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.len().cmp(&b.name.len())));
+    ranked.sort_by(|(a, a_row), (b, b_row)| b.cmp(a).then_with(|| a_row.name.len().cmp(&b_row.name.len())));
     // 同じものが2回出ないようにする(アプリの一覧とファイルの索引の両方にあるなど)
     let mut seen = std::collections::HashSet::new();
-    rows.retain(|r| r.learn_key.as_ref().map_or(true, |k| seen.insert(k.clone())));
+    let mut rows: Vec<_> = ranked.into_iter().map(|(_, row)| row)
+        .filter(|r| r.learn_key.as_ref().map_or(true, |k| seen.insert(k.clone())))
+        .collect();
 
     if mode == Mode::All {
         wait_for_query(&mut rows, text, ctx.config);
@@ -987,6 +995,10 @@ mod tests {
     }
 
     fn run_query(w: &World, input: &str, selected: Option<Mode>) -> (Mode, Vec<Row>) {
+        run_query_with_dict(w, input, selected, None)
+    }
+
+    fn run_query_with_dict(w: &World, input: &str, selected: Option<Mode>, dict: Option<&crate::migemo::Dict>) -> (Mode, Vec<Row>) {
         let tables = [&w.table];
         let ctx = Ctx {
             config: &w.cfg,
@@ -997,8 +1009,8 @@ mod tests {
             env: &FakeEnv,
         };
         let text = selected.map_or_else(|| parse(input, &w.cfg.prefixes()).1, |_| input);
-        let prep = Prepared::new(text.trim(), None);
-        let query = FileQuery::parse(text.trim()).prepare(None, 0);
+        let prep = Prepared::new(text.trim(), dict);
+        let query = FileQuery::parse(text.trim()).prepare(dict, 0);
         let cancel = AtomicBool::new(false);
         let boost = w.learn.for_query(text, ctx.now);
         let hits: Vec<(usize, FileHit)> = w.table.search_ranked(&query, MAX_ROWS, &cancel, false, &boost).into_iter().map(|h| (0, h)).collect();
@@ -1010,6 +1022,96 @@ mod tests {
 
     fn names(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn kaigi_ranks_direct_then_expanded_then_scattered_matches() {
+        let dict = crate::migemo::Dict::parse("かいぎ /会議/");
+        let mut w = world();
+        w.apps = Catalog::new(vec![Item::new(Kind::App, "Zoom", "", r"C:\Zoom.lnk").with_keys(&["web会議"])]);
+        let root = w.table.push(None, r"C:\work", true, 0);
+        w.table.push(Some(root), "議事録_kaigi.docx", false, 0);
+        w.table.push(Some(root), "K_A_I_G_I.docx", false, 0);
+
+        let (_, rows) = run_query_with_dict(&w, "kaigi", None, Some(&dict));
+        assert_eq!(names(&rows), ["議事録_kaigi.docx", "Zoom", "定例会議.xlsx", "K_A_I_G_I.docx"]);
+        assert_eq!(rows[1].sub, "web会議");
+        assert!(rows[3].parts.matched > rows[1].parts.matched);
+
+        w.learn.record("kai", r"path:c:\work\k_a_i_g_i.docx", 0);
+        let (_, rows) = run_query_with_dict(&w, "kaigi", None, Some(&dict));
+        assert_eq!(rows[0].name, "K_A_I_G_I.docx");
+    }
+
+    #[test]
+    fn mitsu_ranks_the_file_above_the_folder() {
+        let dict = crate::migemo::Dict::parse("みつもり /見積/");
+        let mut w = world();
+        let root = w.table.push(None, r"C:\work", true, 0);
+        w.table.push(Some(root), "見積", true, 0);
+        w.table.push(Some(root), "見積_v3.xlsx", false, 0);
+
+        let (_, rows) = run_query_with_dict(&w, "mitsu", None, Some(&dict));
+        assert_eq!(names(&rows), ["見積_v3.xlsx", "見積"]);
+        assert_eq!(rows[0].tag, "file");
+        assert_eq!(rows[1].tag, "folder");
+    }
+
+    #[test]
+    fn exact_app_names_rank_above_files_with_the_same_prefix() {
+        let mut w = world();
+        w.apps = Catalog::new(["Excel", "Teams"].into_iter()
+            .map(|name| Item::new(Kind::App, name, "", format!(r"C:\{name}.lnk"))).collect());
+        let root = w.table.push(None, r"C:\work", true, 0);
+        for app in ["Excel", "Teams"] {
+            let input = app.to_ascii_lowercase();
+            let file = format!("{input}_手順.xlsx");
+            w.table.push(Some(root), &file, false, 0);
+
+            let (_, rows) = run(&w, &input);
+            assert_eq!(names(&rows[..2]), [app, &file]);
+            assert_eq!(rows[0].tag, "app");
+        }
+    }
+
+    #[test]
+    fn note_ranks_notepad_above_a_file_with_the_same_prefix() {
+        let mut w = world();
+        w.apps = Catalog::new(vec![Item::new(Kind::App, "Notepad", "", r"C:\Notepad.lnk")]);
+        let root = w.table.push(None, r"C:\work", true, 0);
+        w.table.push(Some(root), "note_手順.xlsx", false, 0);
+
+        let (_, rows) = run(&w, "note");
+        assert_eq!(names(&rows[..2]), ["Notepad", "note_手順.xlsx"]);
+    }
+
+    #[test]
+    fn visual_studio_with_a_space_ranks_the_app_first_and_highlights_the_space() {
+        let mut w = world();
+        w.apps = Catalog::new(vec![Item::new(Kind::App, "Visual Studio", "", r"C:\Visual Studio.lnk")]);
+        let root = w.table.push(None, r"C:\work", true, 0);
+        w.table.push(Some(root), "visualstudio.txt", false, 0);
+
+        let (_, rows) = run(&w, "Visual Studio");
+        assert_eq!(names(&rows[..2]), ["Visual Studio", "visualstudio.txt"]);
+        assert_eq!(rows[0].positions, (0..13).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn kai_ranks_direct_match_at_a_script_boundary_above_learned_expansion() {
+        let dict = crate::migemo::Dict::parse("かいぎ /会議/");
+        let mut w = world();
+        let root = w.table.push(None, r"C:\work", true, 0);
+        for name in ["議事録kai.xlsx", "foo会議.xlsx"] {
+            w.table.push(Some(root), name, false, 0);
+            w.learn.record("ka", &format!(r"path:c:\work\{name}"), 0);
+        }
+
+        let (_, rows) = run_query_with_dict(&w, "kai", None, Some(&dict));
+        assert_eq!(names(&rows[..2]), ["議事録kai.xlsx", "foo会議.xlsx"]);
+        assert!(rows[0].parts.learn > 0);
+        assert_eq!(rows[0].parts.learn, rows[1].parts.learn);
+        assert!(rows[0].parts.matched > rows[1].parts.matched);
     }
 
     fn process(pid: u32, exe: &str, path: &str) -> Proc {
@@ -1570,7 +1672,7 @@ mod tests {
         assert_eq!(row.name, "Documents");
         let ScoreParts { matched, kind, exact, learn } = row.parts;
         assert!(matched > 0);
-        assert_eq!(kind, 2);
+        assert_eq!(kind, 3);
         assert_eq!(exact, 0);
         assert_eq!(learn, w.learn.boost("doc", key, 0));
         assert_eq!(row.score, matched + kind + exact + learn);
@@ -1600,7 +1702,8 @@ mod tests {
         assert_eq!(rows[0].name, name);
         assert_eq!(rows[0].learn_key.as_deref(), Some(key));
         assert_eq!(rows[0].parts.learn, w.learn.boost("report", key, 0));
-        assert_eq!(rows[0].score, rows[0].parts.matched + rows[0].parts.learn);
+        assert_eq!(rows[0].parts.kind, 12);
+        assert_eq!(rows[0].score, rows[0].parts.matched + rows[0].parts.kind + rows[0].parts.learn);
         assert!(rows.iter().all(|row| row.name != "notes_00000.txt"));
     }
 

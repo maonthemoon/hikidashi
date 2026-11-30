@@ -5,7 +5,7 @@ use crate::catalog::Kind;
 use crate::fuzzy::{self, lower_str};
 use crate::learn::LearnBoost;
 use crate::migemo::{self, Dict};
-use crate::search::{Prepared, TopK};
+use crate::search::{match_rank, MatchRank, Prepared, TopK};
 
 mod query;
 pub use query::{FileQuery, FileSearch};
@@ -40,6 +40,7 @@ pub struct FileHit {
     pub score: i32,
     pub learn: i32,
     pub positions: Vec<u32>,
+    pub(crate) tier: fuzzy::MatchTier,
 }
 
 const PATH_KEY_PREFIX: &str = "path:";
@@ -162,7 +163,7 @@ impl FileTable {
     fn search_range(
         &self, matcher: Matcher<'_>, range: std::ops::Range<usize>, k: usize, cancel: &AtomicBool,
         dirs_only: bool, boost: Option<&LearnBoost<'_>>,
-    ) -> TopK<FileHit, (i32, Reverse<usize>)> {
+    ) -> TopK<FileHit, (MatchRank, Reverse<usize>)> {
         let mut top = TopK::new(k);
         let mut key = String::new();
         let mut parts = Vec::new();
@@ -177,10 +178,10 @@ impl FileTable {
                 continue;
             }
             let Some(m) = matcher.matches(self, id, fl) else { continue };
-            let (score, positions) = match m {
+            let (tier, score, positions) = match m {
                 // 条件だけに一致したときは更新が新しい順(名前で合ったものより下).
-                Matched::Filter => (matcher.filter_score(self.mtime[i]), vec![]),
-                Matched::Name(m) => (fuzzy::rank_score(&m, self.name(id)), m.positions),
+                Matched::Filter => (fuzzy::MatchTier::Filter, matcher.filter_score(self.mtime[i]), vec![]),
+                Matched::Name(m) => (m.tier, fuzzy::rank_score(&m, self.name(id)), m.positions),
             };
             let learn = learning.map_or(0, |boost| {
                 key.clear();
@@ -191,11 +192,11 @@ impl FileTable {
             });
             let rank = if boost.is_some() {
                 let total = score.saturating_add(self.kind(id).search_weight()).saturating_add(learn);
-                (total, Reverse(self.name(id).len()))
+                (match_rank(tier, total, learn), Reverse(self.name(id).len()))
             } else {
-                (score, Reverse(0))
+                (match_rank(tier, score, 0), Reverse(0))
             };
-            top.push(rank, FileHit { id, score, learn, positions });
+            top.push(rank, FileHit { id, score, learn, positions, tier });
         }
         top
     }
