@@ -146,6 +146,17 @@ impl Catalog {
 
     /// 上位k件. `filter`がfalseを返す項目は飛ばす.
     pub fn search(&self, p: &Prepared, k: usize, filter: impl Fn(&Item) -> bool) -> Vec<Hit> {
+        self.search_with_learning(p, k, filter, |_| 0).into_iter().map(|(h, _)| h).collect()
+    }
+
+    /// 一致点と学習点の合計で上位k件を選び, 一致結果と学習点を返す.
+    pub(crate) fn search_with_learning(
+        &self,
+        p: &Prepared,
+        k: usize,
+        filter: impl Fn(&Item) -> bool,
+        learn: impl Fn(&Item) -> i32,
+    ) -> Vec<(Hit, i32)> {
         let mut top = TopK::new(k);
         for (i, (it, pp)) in self.items.iter().zip(&self.prepped).enumerate() {
             if !filter(it) {
@@ -167,7 +178,8 @@ impl Catalog {
                 }
             }
             if let Some(h) = best {
-                top.push(h.score, h);
+                let learned = learn(it);
+                top.push(h.score + learned, (h, learned));
             }
         }
         top.into_sorted().into_iter().map(|(_, h)| h).collect()

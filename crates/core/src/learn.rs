@@ -4,8 +4,13 @@ use std::collections::{HashMap, VecDeque};
 
 /// 「この入力でこれを選んだ」を1位にする加点. 名前の先頭の一致(64点)よりずっと大きい.
 pub const BOOST_EXACT: i32 = 10_000;
+/// 前の入力に続けて打ったときの加点の上限.
+const BOOST_PREFIX: i32 = BOOST_EXACT - 1_000;
 /// よく使う・最近使ったものの加点の上限. 名前の先頭の一致には勝たない大きさ(B4).
 pub const BOOST_MAX_USAGE: i32 = 40;
+const BOOST_PREFIX_MIN: i32 = BOOST_PREFIX - 1_000;
+const BOOST_PREFIX_STEP: i32 = BOOST_MAX_USAGE + 1;
+const MAX_PREFIX_STEPS: usize = ((BOOST_PREFIX - BOOST_PREFIX_MIN) / BOOST_PREFIX_STEP) as usize;
 /// 1つの入力について覚える項目の数
 const PER_QUERY: usize = 5;
 /// 覚える入力の数
@@ -30,6 +35,8 @@ pub struct Learn {
 /// 入力と検索時刻が同じ候補の加点を引く.
 pub struct LearnBoost<'a> {
     exact: &'a [String],
+    /// 前の入力が長い順に, 選んだ項目と加点を持つ.
+    prefixes: Vec<(&'a [String], i32)>,
     usage: &'a HashMap<String, Usage>,
     now: u64,
 }
@@ -74,14 +81,26 @@ impl Learn {
         }
     }
 
-    /// 項目の加点. 同じ入力で選んだことがあれば大きく, 使った回数と新しさで少し.
+    /// 項目の加点. 同じ入力やその先頭部分で選んだ記録と, 回数と新しさを使う.
     pub fn boost(&self, query: &str, key: &str, now: u64) -> i32 {
         self.for_query(query, now).boost(key)
     }
 
     pub fn for_query(&self, query: &str, now: u64) -> LearnBoost<'_> {
-        let exact = self.by_query.get(&norm(query)).map_or(&[][..], Vec::as_slice);
-        LearnBoost { exact, usage: &self.usage, now }
+        let query = norm(query);
+        let exact = self.by_query.get(query.as_str()).map_or(&[][..], Vec::as_slice);
+        // 2文字以上の途中までの入力を調べる. 上限までは1文字ごとの差が使用加点を超える.
+        let mut prefixes: Vec<_> = query.char_indices()
+            .skip(2)
+            .enumerate()
+            .filter_map(|(steps, (end, _))| {
+                let keys = self.by_query.get(&query[..end])?;
+                let score = BOOST_PREFIX_MIN + steps.min(MAX_PREFIX_STEPS) as i32 * BOOST_PREFIX_STEP;
+                Some((keys.as_slice(), score))
+            })
+            .collect();
+        prefixes.reverse();
+        LearnBoost { exact, prefixes, usage: &self.usage, now }
     }
 
     /// 最後に使った時刻の新しい順に, 項目の鍵を`n`件(同じ時刻なら使った回数の多い順)
@@ -134,11 +153,15 @@ impl Learn {
 
 impl LearnBoost<'_> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.usage.is_empty()
+        self.exact.is_empty() && self.prefixes.is_empty() && self.usage.is_empty()
     }
 
     pub fn boost(&self, key: &str) -> i32 {
-        let exact = self.exact.iter().position(|k| k == key).map_or(0, |pos| BOOST_EXACT - pos as i32 * 100);
+        let query_score = if let Some(pos) = self.exact.iter().position(|k| k == key) {
+            BOOST_EXACT - pos as i32 * 100
+        } else {
+            self.prefixes.iter().find(|(keys, _)| keys.iter().any(|k| k == key)).map_or(0, |(_, score)| *score)
+        };
         let usage = self.usage.get(key).map_or(0, |u| {
             let freq = ((u.count as f64).ln_1p() * 8.0) as i32; // 1回で5, 10回で19, 100回で36
             let age_days = self.now.saturating_sub(u.last) / 86_400;
@@ -150,7 +173,7 @@ impl LearnBoost<'_> {
             };
             (freq + recent).min(BOOST_MAX_USAGE)
         });
-        exact + usage
+        query_score + usage
     }
 }
 
@@ -232,6 +255,37 @@ mod tests {
         let other = l.boost("p", "app:ppt", 1000);
         assert!(other > 0 && other <= BOOST_MAX_USAGE);
         assert_eq!(l.boost("pp", "app:word", 1000), 0);
+    }
+
+    #[test]
+    fn longer_prefix_scores_higher_and_exact_takes_precedence() {
+        let mut l = Learn::default();
+        for _ in 0..100 {
+            l.record(" B0 ", "short", 0);
+        }
+        l.record("b0_", "long", 0);
+
+        assert_eq!(l.boost("other", "short", 0), BOOST_MAX_USAGE);
+        let short = l.boost(" B0_P ", "short", 0);
+        let long = l.boost("b0_p", "long", 0);
+        assert!(short > BOOST_MAX_USAGE && short < long);
+        assert!(long < BOOST_EXACT);
+        assert_eq!(l.boost("b0", "long", 0), l.boost("other", "long", 0));
+
+        let exact = l.boost("b0_", "long", 0);
+        assert!(exact > l.boost("b0_", "short", 0));
+        l.record("b0", "long", 0);
+        assert_eq!(l.boost("b0_", "long", 0) - l.boost("other", "long", 0), BOOST_EXACT);
+    }
+
+    #[test]
+    fn prefix_requires_two_characters() {
+        let l = Learn::from_text("q\t会\tone\nq\t会議\ttwo\n");
+        let boost = l.for_query("会議録", 0);
+        assert!(!boost.is_empty());
+        assert_eq!(boost.boost("one"), 0);
+        assert_eq!(boost.boost("two"), BOOST_PREFIX_MIN);
+        assert_eq!(l.boost("会", "one", 0), BOOST_EXACT);
     }
 
     #[test]

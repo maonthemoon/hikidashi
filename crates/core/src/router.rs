@@ -358,14 +358,13 @@ pub(crate) fn catalog_row(src: Source, index: usize, it: &Item) -> Row {
     }
 }
 
-fn item_row(src: Source, index: usize, it: &Item, hit: &Hit, ctx: &Ctx, query: &str) -> Row {
-    let mut row = catalog_row(src, index, it);
-    let key = row.learn_key.as_deref().unwrap_or_default();
+fn item_row(src: Source, it: &Item, hit: &Hit, learn: i32, query: &str) -> Row {
+    let mut row = catalog_row(src, hit.index, it);
     row.parts = ScoreParts {
         matched: hit.score,
         kind: it.kind.search_weight(),
         exact: exact_command_bonus(it, query),
-        learn: ctx.learn.boost(query, key, ctx.now),
+        learn,
     };
     row.score = row.parts.total();
     row.positions.clone_from(&hit.positions);
@@ -811,10 +810,14 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
         Mode::File => &[Source::Folders],
         Mode::Wsl | Mode::Box | Mode::Google | Mode::ChatGpt | Mode::Clipboard | Mode::Calc | Mode::Snapshot | Mode::Calendar => &[],
     };
+    let boost = ctx.learn.for_query(text_trim, ctx.now);
+    let learn = |it: &Item| {
+        if boost.is_empty() { 0 } else { boost.boost(&it.learn_key()) }
+    };
     for &s in sources {
         let cat = ctx.sources.get(s);
-        for h in cat.search(prep, MAX_ROWS, |_| true) {
-            rows.push(item_row(s, h.index, &cat.items[h.index], &h, ctx, text_trim));
+        for (h, learned) in cat.search_with_learning(prep, MAX_ROWS, |_| true, learn) {
+            rows.push(item_row(s, &cat.items[h.index], &h, learned, text_trim));
         }
     }
     // `file_scope`で選んだ索引の検索結果を画面の側から受け取る.
@@ -1506,6 +1509,39 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_learning_promotes_matches_before_taking_50_hits() {
+        let mut w = world();
+        let mut bookmarks: Vec<_> = (0..MAX_ROWS)
+            .map(|i| Item::new(Kind::Bookmark, format!("Report {i:02}"), "", format!("https://example.com/{i}")))
+            .collect();
+        let prior = Item::new(Kind::Bookmark, "Old weekly report", "", "https://example.com/old");
+        let exact = Item::new(Kind::Bookmark, "Old monthly report", "", "https://example.com/monthly");
+        let unmatched = Item::new(Kind::Bookmark, "Meeting notes", "", "https://example.com/notes");
+        let prior_key = prior.learn_key();
+        let exact_key = exact.learn_key();
+        w.learn.record("re", &unmatched.learn_key(), 0);
+        bookmarks.extend([prior, exact, unmatched]);
+        w.bms = Catalog::new(bookmarks);
+
+        let prep = Prepared::new("rep", None);
+        let base = w.bms.search(&prep, MAX_ROWS + 2, |_| true);
+        assert_eq!(base.len(), MAX_ROWS + 2);
+        assert_eq!(base[MAX_ROWS].index, MAX_ROWS);
+
+        w.learn.record("re", &prior_key, 0);
+        let (_, rows) = run(&w, "b rep");
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert_eq!(rows[0].name, "Old weekly report");
+        assert_eq!(rows[0].parts.matched, base[MAX_ROWS].score);
+        assert_eq!(rows[0].parts.learn, w.learn.boost("rep", &prior_key, 0));
+        assert!(rows.iter().all(|row| row.name != "Meeting notes"));
+
+        w.learn.record("rep", &exact_key, 0);
+        let (_, rows) = run(&w, "b rep");
+        assert_eq!(names(&rows[..2]), ["Old monthly report", "Old weekly report"]);
+    }
+
+    #[test]
     fn item_score_parts_include_exact_command_and_learning() {
         let mut w = world();
         let key = w.cmds.items.iter().find(|it| it.name == "Open dotfile").unwrap().learn_key();
@@ -1566,6 +1602,55 @@ mod tests {
         assert_eq!(rows[0].parts.learn, w.learn.boost("report", key, 0));
         assert_eq!(rows[0].score, rows[0].parts.matched + rows[0].parts.learn);
         assert!(rows.iter().all(|row| row.name != "notes_00000.txt"));
+    }
+
+    #[test]
+    fn indexed_prefix_learning_promotes_only_matching_files_before_taking_50_hits() {
+        let mut w = world();
+        let root = w.table.push(None, r"C:\work", true, 0);
+        for i in 0..60 {
+            w.table.push(Some(root), &format!("b0_p{i:02}"), false, 0);
+        }
+        let pac = w.table.push(Some(root), "b0_pac", false, 0);
+        w.table.push(Some(root), "b0_note", false, 0);
+        let key = r"path:c:\work\b0_pac";
+
+        for input in ["b0_", "b0_p"] {
+            let query = FileQuery::parse(input).prepare(None, 0);
+            let base = w.table.search_query(&query, MAX_ROWS, &AtomicBool::new(false), false);
+            assert_eq!(base.len(), MAX_ROWS);
+            assert!(base.iter().all(|hit| hit.id != pac), "{input}");
+        }
+
+        w.learn.record("b0", key, 0);
+        w.learn.record("b0", r"path:c:\work\b0_note", 0);
+        for input in ["b0_", "b0_p"] {
+            let (_, rows) = run_query(&w, input, Some(Mode::File));
+            assert_eq!(rows[0].name, "b0_pac", "{input}");
+            assert_eq!(rows[0].parts.learn, w.learn.boost(input, key, 0));
+            if input == "b0_p" {
+                assert!(rows.iter().all(|row| row.name != "b0_note"));
+            }
+        }
+
+        w.learn.record("b0_", r"path:c:\work\b0_p00", 0);
+        let (_, rows) = run_query(&w, "b0_", Some(Mode::File));
+        assert_eq!(rows[0].name, "b0_p00");
+    }
+
+    #[test]
+    fn indexed_longer_prefix_outweighs_more_uses_of_a_shorter_prefix() {
+        let mut w = world();
+        let root = w.table.push(None, r"C:\work", true, 0);
+        w.table.push(Some(root), "b0_pac", false, 0);
+        w.table.push(Some(root), "b0_pad", false, 0);
+        w.learn.record("b0", r"path:c:\work\b0_pac", 0);
+        w.learn.record("b0", r"path:c:\work\b0_pac", 0);
+        w.learn.record("b0_", r"path:c:\work\b0_pad", 0);
+
+        let (_, rows) = run_query(&w, "b0_p", Some(Mode::File));
+        assert_eq!(names(&rows), ["b0_pad", "b0_pac"]);
+        assert_eq!(rows[0].parts.matched, rows[1].parts.matched);
     }
 
     #[test]
