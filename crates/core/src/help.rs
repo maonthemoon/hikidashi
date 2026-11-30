@@ -308,13 +308,13 @@ mod tests {
     #[test]
     fn all_rows_in_display_order() {
         let rows = build(&Config::default(), "?");
-        assert_eq!(rows.len(), 66);
+        assert_eq!(rows.len(), 67);
         for (range, tag) in [
             (0..12, "keyword"),
-            (12..21, "system"),
-            (21..34, "calc"),
-            (34..56, "syntax"),
-            (56..66, "key"),
+            (12..22, "system"),
+            (22..35, "calc"),
+            (35..57, "syntax"),
+            (57..67, "key"),
         ] {
             assert!(rows[range].iter().all(|row| row.tag == tag));
         }
@@ -358,7 +358,7 @@ mod tests {
         assert_eq!(kind.len(), 12);
         assert!(kind.iter().all(|row| row.name.starts_with("kind:")));
         assert_eq!(names(&build(&cfg, "? ロック")), ["Lock"]);
-        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[12..21]);
+        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[12..22]);
         assert_eq!(names(&build(&cfg, "? SYSTEM ロック\tSCREEN LOC")), ["Lock"]);
 
         let missing = build(&cfg, "? zzz");
@@ -457,7 +457,7 @@ mod tests {
         let manual = include_str!("../../../docs/manual.html");
         let mut cfg = Config::default();
         let all = build(&cfg, "?");
-        for row in &all[56..] {
+        for row in &all[57..] {
             let Action::Manual(id) = &row.action else { panic!("{}: {:?}", row.name, row.action) };
             assert!(manual.contains(&format!("id=\"{id}\"")), "{id}");
         }

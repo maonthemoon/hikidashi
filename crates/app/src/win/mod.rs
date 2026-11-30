@@ -2651,6 +2651,10 @@ impl App {
                             self.restart();
                             return;
                         }
+                        if a == SysAction::HikidashiManual {
+                            self.open_manual(None);
+                            return;
+                        }
                         if let Err(e) = actions::system(a, hwnd) {
                             storage::log(&e);
                         }

@@ -1287,6 +1287,11 @@ mod tests {
         assert_eq!(rows[0].name, "Hikidashi settings");
         let (_, rows) = run(&w, "hikidashi");
         assert_eq!(rows[0].name, "Hikidashi settings");
+        // K91: `manual`, `マニュアル`でマニュアルの行が先頭
+        for q in ["manual", "マニュアル", "manyuaru"] {
+            let (_, rows) = run(&w, q);
+            assert_eq!(rows[0].name, "Hikidashi manual", "{q}");
+        }
     }
 
     #[test]

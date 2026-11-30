@@ -1224,8 +1224,8 @@ pub fn system(a: SysAction, hwnd: HWND) -> Result<(), String> {
             SysAction::Restart => shell("open", "shutdown.exe", "/r /t 0", "", true),
             SysAction::ShutDown => shell("open", "shutdown.exe", "/s /t 0", "", true),
             SysAction::SignOut => shell("open", "shutdown.exe", "/l", "", true),
-            // 画面の側(App::open_settings, App::restart)で行う
-            SysAction::HikidashiSettings | SysAction::RestartHikidashi => Ok(()),
+            // 画面の側(App::open_settings, App::restart, App::open_manual)で行う
+            SysAction::HikidashiSettings | SysAction::RestartHikidashi | SysAction::HikidashiManual => Ok(()),
             SysAction::DisplayOff => {
                 // すぐ送ると, Enterを離したキーで画面がまた点く. 少し待ってから自分の窓に送る(DefWindowProcが消す)
                 let h = hwnd.0 as isize;
