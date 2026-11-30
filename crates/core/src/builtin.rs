@@ -141,8 +141,6 @@ pub enum SysAction {
     RestartHikidashi,
     /// Hikidashiのマニュアルを開く(K91. `settings`と同じく, `manual`と打てば先頭に出す)
     HikidashiManual,
-    /// 自分で登録したエイリアスの一覧(`? alias`)に入る(K91)
-    AliasList,
 }
 
 impl SysAction {
@@ -160,7 +158,6 @@ impl SysAction {
             SysAction::DisplayOff => Sym::Display,
             SysAction::RestartHikidashi => Sym::Reload,
             SysAction::HikidashiManual => Sym::Help,
-            SysAction::AliasList => Sym::Command,
         }
     }
 
@@ -181,7 +178,6 @@ impl SysAction {
             SysAction::DisplayOff => "sys:displayoff",
             SysAction::RestartHikidashi => "sys:hikidashi-restart",
             SysAction::HikidashiManual => "sys:hikidashi-manual",
-            SysAction::AliasList => "sys:alias-list",
         }
     }
 
@@ -197,7 +193,6 @@ impl SysAction {
             "sys:displayoff" => SysAction::DisplayOff,
             "sys:hikidashi-restart" => SysAction::RestartHikidashi,
             "sys:hikidashi-manual" => SysAction::HikidashiManual,
-            "sys:alias-list" => SysAction::AliasList,
             _ => return None,
         })
     }
@@ -225,7 +220,6 @@ pub fn system_items() -> Vec<Item> {
         (SysAction::DisplayOff, "Turn off display", "Turn off the screen now", "displayoff monitoroff screenoff 画面を消す 画面オフ モニターオフ 消灯"),
         (SysAction::RestartHikidashi, "Restart Hikidashi", "Quit and start Hikidashi again", "reload 再起動 リスタート"),
         (SysAction::HikidashiManual, "Hikidashi manual", "Open the manual in the browser", "manual help マニュアル 説明書 使い方 ヘルプ"),
-        (SysAction::AliasList, "Your aliases", "List the aliases you added · Enter to open the list", "alias aliases エイリアス"),
     ];
     list.iter()
         .map(|(a, name, sub, keys)| {
@@ -270,8 +264,7 @@ mod tests {
     fn builtins() {
         assert!(settings_items().iter().any(|s| s.name == "Display" && s.keys.contains(&"ディスプレイ".to_string())));
         let sys = system_items();
-        assert_eq!(sys.len(), 11);
-        assert_eq!(SysAction::from_id(&sys[10].target), Some(SysAction::AliasList));
+        assert_eq!(sys.len(), 10);
         assert_eq!(SysAction::from_id(&sys[9].target), Some(SysAction::HikidashiManual));
         assert_eq!(SysAction::from_id(&sys[8].target), Some(SysAction::RestartHikidashi));
         // Toggle dark modeは消した(K66). 前の版の履歴のidは読まない

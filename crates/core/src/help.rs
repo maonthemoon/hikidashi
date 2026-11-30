@@ -213,11 +213,18 @@ pub struct HelpSources<'a> {
     pub commands: &'a Catalog,
 }
 
-/// `? alias`のときに, `alias`より後ろの語. `alias`, `aliases`, `エイリアス`で始まらなければNone(K91)
-fn alias_words(words: &str) -> Option<&str> {
+/// `alias`より後ろの語. `alias`, `aliases`, `エイリアス`, `eiriasu`で始まらなければNone(K91. `? alias`とふつうの`alias`)
+pub fn alias_words(words: &str) -> Option<&str> {
+    let words = words.trim();
     let mut it = words.splitn(2, char::is_whitespace);
     let first = it.next()?;
-    ["alias", "aliases", "エイリアス"].iter().any(|w| first.eq_ignore_ascii_case(w)).then(|| it.next().unwrap_or("").trim())
+    ["alias", "aliases", "エイリアス", "eiriasu"].iter().any(|w| first.eq_ignore_ascii_case(w)).then(|| it.next().unwrap_or("").trim())
+}
+
+/// 自分で登録したエイリアスの行を`words`で絞ったもの(K91). なければ空
+pub fn alias_rows(cfg: &Config, src: &HelpSources, words: &str) -> Vec<Row> {
+    let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
+    alias_entries(cfg, src).into_iter().filter(|entry| entry.matches(&words)).map(|entry| entry.row).collect()
 }
 
 /// 自作コマンドの行のアイコン(種類ごと)
@@ -274,12 +281,10 @@ fn notice_row(name: &str, sub: &str) -> Row {
 /// ?の一覧を表示順に作り, 全部の語がいずれかの欄に含まれる行を残す. `? alias`なら自分で登録したエイリアスだけ(K91)
 pub fn rows(cfg: &Config, src: &HelpSources, plugins: Vec<Entry>, words: &str) -> Vec<Row> {
     if let Some(rest) = alias_words(words) {
-        let entries = alias_entries(cfg, src);
-        if entries.is_empty() {
+        if cfg.alias.is_empty() && cfg.command.is_empty() {
             return vec![notice_row("No aliases yet", "Add them in Settings > Aliases")];
         }
-        let words: Vec<String> = rest.split_whitespace().map(str::to_lowercase).collect();
-        let rows: Vec<Row> = entries.into_iter().filter(|entry| entry.matches(&words)).map(|entry| entry.row).collect();
+        let rows = alias_rows(cfg, src, rest);
         return if rows.is_empty() { vec![notice_row("No matching alias", "Clear the words after ? alias to see all")] } else { rows };
     }
     let system = src.system;
@@ -401,13 +406,13 @@ mod tests {
     #[test]
     fn all_rows_in_display_order() {
         let rows = build(&Config::default(), "?");
-        assert_eq!(rows.len(), 68);
+        assert_eq!(rows.len(), 67);
         for (range, tag) in [
             (0..12, "keyword"),
-            (12..23, "system"),
-            (23..36, "calc"),
-            (36..58, "syntax"),
-            (58..68, "key"),
+            (12..22, "system"),
+            (22..35, "calc"),
+            (35..57, "syntax"),
+            (57..67, "key"),
         ] {
             assert!(rows[range].iter().all(|row| row.tag == tag));
         }
@@ -451,7 +456,7 @@ mod tests {
         assert_eq!(kind.len(), 12);
         assert!(kind.iter().all(|row| row.name.starts_with("kind:")));
         assert_eq!(names(&build(&cfg, "? ロック")), ["Lock"]);
-        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[12..23]);
+        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[12..22]);
         assert_eq!(names(&build(&cfg, "? SYSTEM ロック\tSCREEN LOC")), ["Lock"]);
 
         let missing = build(&cfg, "? zzz");
@@ -553,7 +558,7 @@ mod tests {
         let manual = include_str!("../../../docs/manual.html");
         let mut cfg = Config::default();
         let all = build(&cfg, "?");
-        for row in &all[58..] {
+        for row in &all[57..] {
             let Action::Manual(id) = &row.action else { panic!("{}: {:?}", row.name, row.action) };
             assert!(manual.contains(&format!("id=\"{id}\"")), "{id}");
         }

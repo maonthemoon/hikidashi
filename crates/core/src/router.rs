@@ -666,6 +666,24 @@ pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileH
 
 /// 選んだモードと入力欄の文字から行を作る. 文字の先頭にあるキーワードは読み直さない.
 pub fn build_for_mode(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> Vec<Row> {
+    // `alias`(`エイリアス`)と打つと, 自分で登録したエイリアスを先頭に並べ, その下にふつうの結果(K91. モックの1=B).
+    // `alias mitsu`のように続けたら, エイリアスの中で絞って, 合うものだけ. 合うものがなければふつうの検索
+    if mode == Mode::All {
+        if let Some(rest) = help::alias_words(text) {
+            let src = help::HelpSources { system: ctx.sources.system, apps: ctx.sources.apps, commands: ctx.sources.commands };
+            let mut rows = help::alias_rows(ctx.config, &src, rest);
+            if !rows.is_empty() {
+                if rest.is_empty() {
+                    rows.extend(build_normal(mode, text, ctx, prep, file_hits));
+                }
+                return rows;
+            }
+        }
+    }
+    build_normal(mode, text, ctx, prep, file_hits)
+}
+
+fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> Vec<Row> {
     let text_trim = text.trim();
     // 計算の行は計算のモードのときだけ. 答えが出ないときは何も出さない(K50)
     if mode == Mode::Calc {
@@ -1297,10 +1315,21 @@ mod tests {
             let (_, rows) = run(&w, q);
             assert_eq!(rows[0].name, "Hikidashi manual", "{q}");
         }
+        // K91: `alias`で登録したエイリアスが先頭に並び, その下にふつうの結果. 続けた語ではエイリアスだけを絞る
         for q in ["alias", "aliases", "エイリアス", "eiriasu"] {
             let (_, rows) = run(&w, q);
-            assert_eq!(rows[0].name, "Your aliases", "{q}");
+            assert_eq!(names(&rows[..3]), ["ppt → PowerPoint", "jira", "Open dotfile"], "{q}");
+            assert!(rows[..3].iter().all(|r| r.tag == "alias"));
         }
+        let (_, rows) = run(&w, "alias dot");
+        assert_eq!(names(&rows), ["Open dotfile"]);
+        let (_, rows) = run(&w, "alias ppt");
+        assert_eq!(names(&rows), ["ppt → PowerPoint"]);
+        let Action::Alias { query: false, then, .. } = &rows[0].action else { panic!("{:?}", rows[0].action) };
+        assert!(matches!(**then, Action::Item { source: Source::Apps, .. }));
+        // `aliasx`や, 合うエイリアスがないときはふつうの検索
+        let (_, rows) = run(&w, "alias budget");
+        assert!(rows.iter().all(|r| r.tag != "alias"));
     }
 
     #[test]

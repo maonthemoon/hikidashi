@@ -2656,11 +2656,6 @@ impl App {
                             return;
                         }
                         self.confirm = None;
-                        // エイリアスの一覧に入る(K91). 窓は隠さない
-                        if a == SysAction::AliasList {
-                            self.fill("? alias ");
-                            return;
-                        }
                         // 先に窓を隠してから(ロックやスリープの前に)
                         let key = row.learn_key.clone();
                         self.finish(key);
