@@ -229,6 +229,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("What you type, for example ppt", "打つ文字です(例: ppt)"),
     ("Web address", "アドレス"),
     ("{q} is replaced with what you type after the word.", "{q}は, 語のあとに打った文字に置き換わります."),
+    ("Use {q?} if it can be left empty.", "空でも開くなら{q?}と書きます."),
     ("Shown as", "表示名"),
     ("Optional, for example Open Jira issue", "なくてもよい(例: Open Jira issue)"),
     ("Shown as \"Open in <name>\"", "「Open in <名前>」と出ます"),

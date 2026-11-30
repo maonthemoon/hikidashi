@@ -17,7 +17,7 @@ pub fn keyword_chip(row: &Row) -> Option<(&str, bool)> {
     }
     match &row.action {
         Action::Fill(k) => Some(k.trim_end()).filter(|k| !k.is_empty()).map(|kw| (kw, k.ends_with(' '))),
-        Action::Alias { keyword, query, .. } => Some((keyword.as_str(), *query)),
+        Action::Alias { keyword, space, .. } => Some((keyword.as_str(), *space)),
         _ => None,
     }
 }
@@ -239,7 +239,7 @@ fn command_icon(c: &crate::config::Command) -> Icon {
 }
 
 /// 自分で登録したエイリアスの行(K91). 設定画面の`Aliases`と同じ順(アプリの別名, そのあとWebページ, コマンド, ファイル, フォルダー).
-/// `Enter`は, 文字を取るものなら入力欄を`keyword `にし, 取らないものはキーワードを打って`Enter`したのと同じものを開く
+/// `Enter`は, 続きが必須(`{q}`)なら入力欄を`keyword `にし, そうでなければキーワードを打って`Enter`したのと同じものを開く(K92)
 fn alias_entries(cfg: &Config, src: &HelpSources) -> Vec<Entry> {
     let mut out = Vec::new();
     for (word, target) in &cfg.alias {
@@ -251,14 +251,15 @@ fn alias_entries(cfg: &Config, src: &HelpSources) -> Vec<Entry> {
             }
             None => (Action::Fill(word.clone()), Icon::Kind(Kind::App), None, "App alias · the app was not found".to_string()),
         };
-        let mut e = Entry::new(&format!("{word} → {target}"), &sub, "alias", icon, Action::Alias { keyword: word.clone(), query: false, then: Box::new(then) }, word);
+        let mut e = Entry::new(&format!("{word} → {target}"), &sub, "alias", icon, Action::Alias { keyword: word.clone(), query: false, space: false, then: Box::new(then) }, word);
         e.row.learn_key = learn;
         out.push(e);
     }
     for (i, c) in cfg.command.iter().enumerate() {
         let title = c.title.as_deref().unwrap_or(&c.name);
         let what = c.target().map(|(_, w)| w).unwrap_or("");
-        let query = c.takes_query();
+        // `{q}`は続きを待ち, `{q?}`は名前だけでも開く(K92)
+        let query = c.requires_query();
         let (then, learn) = match src.commands.items.get(i).filter(|_| !query) {
             Some(it) => {
                 let r = router::catalog_row(Source::Commands, i, it);
@@ -266,7 +267,7 @@ fn alias_entries(cfg: &Config, src: &HelpSources) -> Vec<Entry> {
             }
             None => (Action::Fill(format!("{} ", c.name)), None),
         };
-        let mut e = Entry::new(title, what, "alias", command_icon(c), Action::Alias { keyword: c.name.clone(), query, then: Box::new(then) }, &c.name);
+        let mut e = Entry::new(title, what, "alias", command_icon(c), Action::Alias { keyword: c.name.clone(), query, space: c.takes_query(), then: Box::new(then) }, &c.name);
         e.row.learn_key = learn;
         out.push(e);
     }
@@ -394,6 +395,14 @@ mod tests {
         assert_eq!(**then, Action::Path(r"C:\m.xlsx".into()));
         assert_eq!(keyword_chip(&all[2]), Some(("tracker", true)));
         assert_eq!(keyword_chip(&all[3]), Some(("mitsumori", false)));
+        // `{q?}`(K92): 右端は`␣`付きだが, Enterは名前だけでもすぐ開く
+        let opt = Config::parse("[[command]]\nname = \"repos\"\nurl = \"https://example.com/?q={q?}\"\n").unwrap();
+        let opt_cmds = Catalog::new(router::command_items(&opt));
+        let opt_src = HelpSources { system: &sys, apps: &apps, commands: &opt_cmds };
+        let r = &rows(&opt, &opt_src, vec![], "alias")[0];
+        assert_eq!(keyword_chip(r), Some(("repos", true)));
+        let Action::Alias { query: false, space: true, then, .. } = &r.action else { panic!("{:?}", r.action) };
+        assert_eq!(**then, Action::Item { source: Source::Commands, index: 0 });
         // 続けた語で絞る. エイリアスやaliasesでも同じ
         assert_eq!(names(&rows(&cfg, &src, vec![], "エイリアス mitsu")), ["mitsumori"]);
         assert_eq!(names(&rows(&cfg, &src, vec![], "Aliases ppt")), ["ppt → PowerPoint"]);

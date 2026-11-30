@@ -3,7 +3,7 @@
 
 use crate::calc;
 use crate::catalog::{Catalog, Hit, Item, Kind};
-use crate::config::{CommandKind, Config};
+use crate::config::{self, CommandKind, Config};
 use crate::files::{FileHit, FileQuery, FileTable};
 use crate::help;
 use crate::learn::Learn;
@@ -124,9 +124,9 @@ pub enum Action {
     ScriptLine(String),
     /// Outlookの予定(K62). `Enter`でOutlookで開く. `copy`は`→`のメニューのCopyで入れる1行
     Appointment { entry_id: String, copy: String },
-    /// 自分で登録したエイリアスの1件(K91. `? alias`の一覧). `query`なら入力欄を`keyword `にして続きを待つ.
-    /// そうでなければ`then`(キーワードを打って`Enter`したのと同じ動き)を行う
-    Alias { keyword: String, query: bool, then: Box<Action> },
+    /// 自分で登録したエイリアスの1件(K91. `? alias`の一覧). `query`なら入力欄を`keyword `にして続きを待つ(`{q}`. K92).
+    /// そうでなければ`then`(キーワードを打って`Enter`したのと同じ動き)を行う. `space`は後ろに文字を取るか(`{q}`か`{q?}`. 右端の`␣`と`Tab`)
+    Alias { keyword: String, query: bool, space: bool, then: Box<Action> },
 }
 
 /// アイコンの手がかり(K2). 画面の側でWindowsのアイコンを引く.
@@ -491,13 +491,31 @@ fn command_with_arg(text: &str, cfg: &Config) -> Option<Row> {
     }
     let title = c.title.clone().unwrap_or_else(|| c.name.clone());
     let (action, tag, icon) = if let Some(u) = &c.url {
-        (Action::OpenUrl(u.replace("{q}", &url_encode(rest))), "url", Icon::Web)
+        (Action::OpenUrl(config::fill_query(u, &url_encode(rest))), "url", Icon::Web)
     } else {
         let r = c.run.clone().unwrap_or_default();
-        let cmd = if r.contains("{q}") { r.replace("{q}", rest) } else { format!("{r} {rest}") };
+        let cmd = if c.takes_query() { config::fill_query(&r, rest) } else { format!("{r} {rest}") };
         (Action::Run(cmd), "run", Icon::Kind(Kind::Command))
     };
     Some(Row { name: rest.to_string(), sub: title, sub_bold: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0 })
+}
+
+/// `{q}`のある自作コマンドの行は, 名前の後ろの文字がないと開かない(K92).
+/// `Enter`で入力欄を`jira `にして続きを待つ. もう`jira `と打ってあれば何もせず, 続きを打つよう2行目で促す
+fn wait_for_query(rows: &mut [Row], text: &str, cfg: &Config) {
+    let typed = text.trim_start();
+    for r in rows.iter_mut() {
+        let Action::Item { source: Source::Commands, index } = r.action else { continue };
+        let Some(c) = cfg.command.get(index).filter(|c| c.requires_query()) else { continue };
+        let waiting = typed.get(..c.name.len()).is_some_and(|head| head.eq_ignore_ascii_case(&c.name))
+            && typed.get(c.name.len()..).is_some_and(|rest| !rest.is_empty() && rest.trim().is_empty());
+        if waiting {
+            r.sub = format!("Type what goes after {}", c.name);
+            r.action = Action::Copy(String::new());
+        } else {
+            r.action = Action::Fill(format!("{} ", c.name));
+        }
+    }
 }
 
 /// URLに入れる文字の変換(英数字と一部の記号以外を%XXにする)
@@ -787,6 +805,9 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
     let mut seen = std::collections::HashSet::new();
     rows.retain(|r| r.learn_key.as_ref().map_or(true, |k| seen.insert(k.clone())));
 
+    if mode == Mode::All {
+        wait_for_query(&mut rows, text, ctx.config);
+    }
     let mut out = head;
     out.extend(rows);
     out.truncate(MAX_ROWS);
@@ -1243,6 +1264,35 @@ mod tests {
             assert_eq!(names(&rows), vec![arg, "gh.pdf"]);
             assert_eq!(rows[0].action, Action::OpenUrl(format!("https://example.com/search?q={encoded}")));
         }
+    }
+
+    #[test]
+    fn query_required_or_optional_k92() {
+        let mut w = world();
+        let cfg = Config::parse("[[command]]\nname = 'tk'\nurl = 'https://tk.example.com/browse/{q}'\n[[command]]\nname = 'repos'\nurl = 'https://example.com/repos?q=me+{q?}'\n[[command]]\nname = 'ed'\nrun = 'notepad {q}'\n").unwrap();
+        w.cfg.command.extend(cfg.command);
+        w.cmds = Catalog::new(command_items(&w.cfg));
+        // `{q}`: 名前だけなら開かずに`tk `にして待つ. `tk `のままなら何もしない
+        let (_, rows) = run(&w, "tk");
+        assert_eq!(rows[0].name, "tk");
+        assert_eq!(rows[0].action, Action::Fill("tk ".into()));
+        let (_, rows) = run(&w, "tk ");
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("tk", "Type what goes after tk"));
+        assert_eq!(rows[0].action, Action::Copy(String::new()));
+        let (_, rows) = run(&w, "tk ABC-1");
+        assert_eq!(rows[0].action, Action::OpenUrl("https://tk.example.com/browse/ABC-1".into()));
+        // `run`の`{q}`も同じ
+        let (_, rows) = run(&w, "ed");
+        assert_eq!(rows[0].action, Action::Fill("ed ".into()));
+        let (_, rows) = run(&w, "ed a.txt");
+        assert_eq!(rows[0].action, Action::Run("notepad a.txt".into()));
+        // `{q?}`: 名前だけでもすぐ開く(空で開くのは画面の側). 続けば入れて開く
+        let (_, rows) = run(&w, "repos");
+        assert!(matches!(rows[0].action, Action::Item { source: Source::Commands, .. }), "{:?}", rows[0].action);
+        let (_, rows) = run(&w, "repos ");
+        assert!(matches!(rows[0].action, Action::Item { source: Source::Commands, .. }), "{:?}", rows[0].action);
+        let (_, rows) = run(&w, "repos admin");
+        assert_eq!(rows[0].action, Action::OpenUrl("https://example.com/repos?q=me+admin".into()));
     }
 
     #[test]

@@ -2448,8 +2448,8 @@ impl App {
         let mut mode = self.mode;
         let t = if let Action::Fill(t) = &row.action {
             Some(t.clone())
-        } else if let Action::Alias { keyword, query, .. } = &row.action {
-            Some(if *query { format!("{keyword} ") } else { keyword.clone() })
+        } else if let Action::Alias { keyword, space, .. } = &row.action {
+            Some(if *space { format!("{keyword} ") } else { keyword.clone() })
         } else if matches!(row.action, Action::Manual(_)) {
             return;
         } else if self.ext.view {
@@ -2597,7 +2597,7 @@ impl App {
                 return;
             }
             // `? alias`の1行(K91): 文字を取るものは続きを待ち, 取らないものはキーワードを打って`Enter`したのと同じものを開く
-            Action::Alias { keyword, query, then } => {
+            Action::Alias { keyword, query, then, .. } => {
                 if *query {
                     let t = format!("{keyword} ");
                     self.fill(&t);
@@ -2681,10 +2681,16 @@ impl App {
                             self.start_script(it.data as usize, String::new());
                             return;
                         }
+                        // `{q}`のあるものは続きを打つまで開かない(K92. 最近使ったものの行などから来たとき)
+                        if (it.args == "url" || it.args == "run") && config::requires_query(&it.target) {
+                            let t = format!("{} ", it.keys.first().unwrap_or(&it.name));
+                            self.fill(&t);
+                            return;
+                        }
                         if it.args == "url" {
-                            actions::open_url(&it.target.replace("{q}", ""), &cfg)
+                            actions::open_url(&config::fill_query(&it.target, ""), &cfg)
                         } else {
-                            actions::run_command(&it.target.replace("{q}", ""))
+                            actions::run_command(&config::fill_query(&it.target, ""))
                         }
                     }
                     Kind::File | Kind::Folder => actions::open_path(&it.target, &cfg, Some(it.kind == Kind::Folder)),

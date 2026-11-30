@@ -290,7 +290,7 @@ pub struct Command {
     /// 一覧に出す名前. 省略すると`name`
     #[serde(default)]
     pub title: Option<String>,
-    /// URLのひな形. `{q}`に名前の後ろの文字が入る(例: `jira ABC-123`)
+    /// URLのひな形. `{q}`に名前の後ろの文字が入る(例: `jira ABC-123`). `{q}`は続きが必須, `{q?}`は空でもよい(K92)
     #[serde(default)]
     pub url: Option<String>,
     /// 実行するコマンド(例: `code "C:\Users\me\dotfile"`). `{q}`も使える
@@ -321,10 +321,30 @@ impl Command {
             .find_map(|(k, v)| v.as_deref().filter(|s| !s.trim().is_empty()).map(|v| (k, v)))
     }
 
-    /// 名前の後ろに文字を取るか(`url`か`run`に`{q}`がある. K85)
+    /// 名前の後ろに文字を取るか(`url`か`run`に`{q}`か`{q?}`がある. K85, K92)
     pub fn takes_query(&self) -> bool {
-        [&self.url, &self.run].into_iter().any(|v| v.as_deref().is_some_and(|s| s.contains("{q}")))
+        [&self.url, &self.run].into_iter().any(|v| v.as_deref().is_some_and(|s| s.contains(QUERY) || s.contains(QUERY_OPT)))
     }
+
+    /// 名前の後ろの文字がないと開かないか(`url`か`run`に`{q}`がある. `{q?}`だけなら空でも開く. K92)
+    pub fn requires_query(&self) -> bool {
+        [&self.url, &self.run].into_iter().any(|v| v.as_deref().is_some_and(requires_query))
+    }
+}
+
+/// 名前の後ろの文字が入る印. 続きが必須(K92)
+pub const QUERY: &str = "{q}";
+/// 名前の後ろの文字が入る印. 空でもよい(K92)
+pub const QUERY_OPT: &str = "{q?}";
+
+/// ひな形に`{q}`(続きが必須の印)があるか(K92)
+pub fn requires_query(template: &str) -> bool {
+    template.contains(QUERY)
+}
+
+/// ひな形の`{q}`と`{q?}`を`q`に置き換える(K92)
+pub fn fill_query(template: &str, q: &str) -> String {
+    template.replace(QUERY_OPT, q).replace(QUERY, q)
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -674,7 +694,8 @@ pub fn to_toml(c: &Config) -> String {
         line(&format!("{} = {}", key(k), q(v)));
     }
     line("");
-    line("# Your own commands. \"url\" opens a web page ({q} is what you type after the name).");
+    line("# Your own commands. \"url\" opens a web page ({q} is what you type after the name.");
+    line("# With {q} it waits until you type something; use {q?} if it can be left empty).");
     line("# \"run\" runs a command. \"file\" and \"folder\" open that file or folder.");
     if c.command.is_empty() {
         line("# [[command]]");

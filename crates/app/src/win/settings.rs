@@ -2276,6 +2276,7 @@ fn open_editor(owner: HWND, kind: EditKind) {
             groups.push(Group { modes: &[1, 2, 3, 4], section: p.finish() });
             let mut p = Page::new(&mut m, X, y2, FW);
             p.form_hint("{q} is replaced with what you type after the word.");
+            p.form_hint("Use {q?} if it can be left empty.");
             let mut y3 = p.y;
             groups.push(Group { modes: &[1, 2], section: p.finish() });
             let mut p = Page::new(&mut m, X, y2, FW);
