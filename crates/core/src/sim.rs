@@ -7,6 +7,7 @@ use crate::learn::Learn;
 use crate::migemo::Dict;
 use crate::router::{self, Action, Ctx, Env, FileScope, PathKind, Row, Sources, MAX_ROWS};
 use crate::search::Prepared;
+use crate::searchlog::ranked_rows;
 use crate::{config::Config, help};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -17,7 +18,6 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 const DICTIONARY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/SKK-JISYO.L");
-const SHOW_ROWS: usize = 10;
 const SECONDS_PER_DAY: i128 = 86_400;
 
 #[derive(Deserialize)]
@@ -438,8 +438,8 @@ pub fn run(path: &Path, only: Option<&str>, show: Option<&str>, mut out: impl Wr
         }
         if !failures.is_empty() || show == Some(case.id.as_str()) {
             writeln!(out, "  spec: {}", case.spec).map_err(output_error)?;
-            for (i, row) in rows.iter().take(SHOW_ROWS).enumerate() {
-                writeln!(out, "  #{} {} {:?} {}  score {} ({})", i + 1, row.tag, row.name, row.sub, row.score, row.parts).map_err(output_error)?;
+            for line in ranked_rows(&rows) {
+                writeln!(out, "  {line}").map_err(output_error)?;
             }
         }
     }

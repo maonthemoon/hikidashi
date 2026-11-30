@@ -14,6 +14,7 @@ pub mod kill;
 pub mod files;
 pub mod boxdrive;
 pub mod search;
+pub mod searchlog;
 pub mod builtin;
 pub mod config;
 pub mod iconpx;

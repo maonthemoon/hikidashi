@@ -166,6 +166,12 @@ impl SysAction {
         matches!(self, SysAction::Restart | SysAction::ShutDown | SysAction::SignOut)
     }
 
+    /// まだ確かめていなければ, 確認を出す操作のIDを返す.
+    pub fn pending_confirmation(self, confirmed: Option<&str>) -> Option<&'static str> {
+        let id = self.id();
+        (self.needs_confirm() && confirmed != Some(id)).then_some(id)
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             SysAction::Lock => "sys:lock",
@@ -273,6 +279,16 @@ mod tests {
         assert_eq!(SysAction::from_id(&sys[6].target), Some(SysAction::HikidashiSettings));
         assert!(SysAction::from_id(&sys[4].target).unwrap().needs_confirm());
         assert!(!SysAction::Lock.needs_confirm());
+    }
+
+    #[test]
+    fn system_action_waits_for_its_own_confirmation() {
+        for action in [SysAction::Restart, SysAction::ShutDown, SysAction::SignOut] {
+            assert_eq!(action.pending_confirmation(None), Some(action.id()));
+            assert_eq!(action.pending_confirmation(Some("sys:lock")), Some(action.id()));
+            assert_eq!(action.pending_confirmation(Some(action.id())), None);
+        }
+        assert_eq!(SysAction::Lock.pending_confirmation(None), None);
     }
 }
 

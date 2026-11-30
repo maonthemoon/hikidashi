@@ -208,6 +208,7 @@ pub fn log(msg: &str) {
         let _ = std::fs::remove_file(&path);
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{} {}", super::util::now_secs(), msg);
+        // 複数行の記録に別のスレッドのログが挟まらないよう, まとめて書く.
+        let _ = f.write_all(format!("{} {msg}\n", super::util::now_secs()).as_bytes());
     }
 }

@@ -31,10 +31,18 @@ pub struct Config {
     pub ui: Ui,
     /// 検索まわりの入れ切り(最近のもの, クリップボードの履歴)
     pub search: Search,
+    /// 設定ファイルで切り替える診断用の設定
+    pub debug: DebugConfig,
     /// メインのほかのホットキー(選んだ文字で開く)
     pub hotkeys: Hotkeys,
     /// 拡張ごとの設定(`[ext.mipi] masked_write = "…"`. K52). 中身は拡張に渡すだけ
     pub ext: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DebugConfig {
+    pub search_log: bool,
 }
 
 /// 検索まわりの入れ切り
@@ -466,6 +474,7 @@ impl Default for Config {
             menu: Menu::default(),
             ui: Ui::default(),
             search: Search::default(),
+            debug: DebugConfig::default(),
             hotkeys: Hotkeys::default(),
             ext: BTreeMap::new(),
         }
@@ -829,6 +838,12 @@ pub fn to_toml(c: &Config) -> String {
     line(&format!("recent = {}", c.search.recent));
     line(&format!("clipboard_history = {}", c.search.clipboard_history));
     line("");
+    if c.debug.search_log {
+        line("# Write search inputs and results to hikidashi.log.");
+        line("[debug]");
+        line("search_log = true");
+        line("");
+    }
     line("# selection: open Hikidashi with the text selected in the app in front. Leave empty to turn it off.");
     line("[hotkeys]");
     line(&format!("selection = {}", q(&c.hotkeys.selection)));
@@ -970,6 +985,16 @@ mod tests {
         assert_eq!(c.prefix.wsl, "");
         assert_eq!(c.files.exclude, vec![".git", "old*"]);
         assert!(!c.prefixes().iter().any(|(_, m)| *m == crate::router::Mode::Wsl));
+        assert_eq!(Config::parse(&to_toml(&c)).unwrap(), c);
+    }
+
+    #[test]
+    fn search_log_is_opt_in_and_round_trips() {
+        for src in ["", "[debug]\n", "[debug]\nsearch_log = false\n", &template()] {
+            assert!(!Config::parse(src).unwrap().debug.search_log);
+        }
+        let c = Config::parse("[debug]\nsearch_log = true\n").unwrap();
+        assert!(c.debug.search_log);
         assert_eq!(Config::parse(&to_toml(&c)).unwrap(), c);
     }
 

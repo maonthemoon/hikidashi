@@ -49,6 +49,7 @@ use hikidashi_core::modering::{self, RingKeyAction, RingKind};
 use hikidashi_core::pathlike;
 use hikidashi_core::router::{self, Action, Ctx, Env, FileScope, Mode, PathKind, Row, Source, Sources};
 use hikidashi_core::search::Prepared;
+use hikidashi_core::searchlog::{self, Event as SearchEvent, Files as SearchFiles};
 use indexer::Shared;
 use searcher::{Job, Searcher};
 use std::cell::{Cell, RefCell};
@@ -148,6 +149,8 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub sel: usize,
     pub row: Row,
+    row_index: usize,
+    search_top: Vec<Row>,
 }
 
 #[derive(Default)]
@@ -486,6 +489,7 @@ impl App {
         let query = self.search_query(&input, &text);
         if text.trim() == ":stats" {
             self.rows = self.stats_rows();
+            self.log_search_results(&text, query.0, SearchFiles::NotSearched, &self.rows);
             self.sel = 0;
             self.top = 0;
             self.pending = None;
@@ -497,6 +501,7 @@ impl App {
         if let Some(rows) = help_rows.or_else(|| self.special_rows(&text)) {
             self.searcher.cancel();
             self.pending = None;
+            self.log_search_results(&text, query.0, SearchFiles::NotSearched, &rows);
             self.set_rows(rows, vec![]);
             return;
         }
@@ -523,6 +528,7 @@ impl App {
             let tables = self.shared.snapshot_slot(slot);
             if !tables.is_empty() {
                 self.searcher.submit(Job { gen: self.gen, text: text.trim().to_string(), dirs_only: false, tables });
+                self.log_search_results(&text, query.0, SearchFiles::Waiting, &quick);
                 self.pending = Some((self.gen, quick));
                 unsafe {
                     SetTimer(Some(self.hwnd), TIMER_QUICK, QUICK_MS, None);
@@ -532,7 +538,43 @@ impl App {
         }
         self.searcher.cancel();
         self.pending = None;
+        self.log_search_results(&text, query.0, SearchFiles::NotSearched, &quick);
         self.set_rows(quick, vec![]);
+    }
+
+    fn log_search_results(&self, text: &str, mode: Mode, files: SearchFiles, rows: &[Row]) {
+        if self.config.debug.search_log {
+            storage::log(&searchlog::results(text, mode, files, rows));
+        }
+    }
+
+    fn log_search_event(&self, event: SearchEvent<'_>, rows: &[Row]) {
+        if !self.config.debug.search_log || self.composing() {
+            return;
+        }
+        let text = self.edit_text();
+        let rows = match event {
+            SearchEvent::Left if text.is_empty() => return,
+            // 速報を出す前に閉じたときは, 前の入力の一覧でなく今の入力の速報を記録する.
+            SearchEvent::Left => self.pending.as_ref()
+                .filter(|(gen, _)| *gen == self.gen)
+                .map_or(self.rows.as_slice(), |(_, rows)| rows.as_slice()),
+            SearchEvent::Enter { .. } => rows,
+        };
+        let count = |slot| self.shared.snapshot_slot(slot).iter().map(|table| table.len()).sum();
+        let state = searchlog::State {
+            dict_loaded: self.dict.get().is_some(),
+            user: count(indexer::SLOT_USER),
+            boxdrive: count(indexer::SLOT_BOX),
+            wsl: count(indexer::SLOT_WSL),
+            commands: self.commands.len(),
+            file_aliases: self.commands.items.iter().filter(|item| item.args == router::ALIAS_ARG).count(),
+            app_aliases: self.config.alias.len(),
+            learn_queries: self.learn.query_count(),
+        };
+        if let Some(log) = searchlog::event(&text, event, state, rows) {
+            storage::log(&log);
+        }
     }
 
     /// ふつうの検索ではない一覧. なければNone
@@ -621,7 +663,9 @@ impl App {
         self.pending = None;
         let input = self.input();
         let text = self.edit_text();
-        let rows = self.build_rows(self.search_query(&input, &text), &done.hits, &done.tables, None);
+        let query = self.search_query(&input, &text);
+        let rows = self.build_rows(query, &done.hits, &done.tables, None);
+        self.log_search_results(&text, query.0, SearchFiles::Arrived(done.elapsed_ms), &rows);
         // 先に出した一覧で選びを動かしていなければ1行目を選ぶ
         self.set_rows(rows, done.tables);
     }
@@ -838,6 +882,11 @@ impl App {
         self.stats.shown_at = Some(Instant::now());
     }
 
+    fn dismiss(&mut self) {
+        self.log_search_event(SearchEvent::Left, &self.rows);
+        self.hide();
+    }
+
     fn hide(&mut self) {
         self.close_mode_ring("hide");
         self.chip_pressed = false;
@@ -887,7 +936,7 @@ impl App {
         } else if self.composing() && unsafe { GetForegroundWindow() } != self.hwnd {
             self.focus_compose();
         } else {
-            self.hide();
+            self.dismiss();
         }
     }
 
@@ -1493,7 +1542,7 @@ impl App {
                     self.menu = None;
                     self.layout();
                 } else {
-                    self.hide();
+                    self.dismiss();
                 }
                 true
             }
@@ -2384,7 +2433,11 @@ impl App {
 
     /// 行が指すパス(ファイル, フォルダー, アプリのショートカット)
     fn row_path(&self, row: &Row) -> Option<String> {
-        match &row.action {
+        self.action_path(&row.action)
+    }
+
+    fn action_path(&self, action: &Action) -> Option<String> {
+        match action {
             Action::File { table, id } => self.tables.get(*table).map(|t| t.path(*id)),
             Action::Path(p) => Some(p.clone()),
             Action::BoxUrl { local: Some(p), .. } => Some(p.clone()),
@@ -2489,6 +2542,7 @@ impl App {
             _ => false,
         };
         let Some(p) = self.row_path(&row).filter(|_| file_like) else { return };
+        self.log_search_event(SearchEvent::Enter { index: self.sel, row: &row }, &self.rows);
         let r = match actions::terminal(&self.config) {
             Some(t) => actions::open_with(&t, &p, self.row_is_dir(&row), true),
             None => Err("No terminal found. Install WezTerm or Windows Terminal, or add one in Settings > Apps".into()),
@@ -2504,7 +2558,7 @@ impl App {
         let _d = diag::doing("Enter (open)");
         if let Some(m) = self.menu.take() {
             if let Some(mi) = m.items.get(m.sel).cloned() {
-                self.run_menu(&m.row, &mi.act);
+                self.run_menu(m, &mi.act);
             }
             return;
         }
@@ -2570,9 +2624,53 @@ impl App {
     }
 
     fn run_row(&mut self, row: &Row, admin: bool) {
-        let cfg = self.config.clone();
+        let mut action = &row.action;
+        while let Action::Alias { query: false, then, .. } = action {
+            action = then;
+        }
+        let item = match action {
+            Action::Item { source, index } => self.item(*source, *index),
+            _ => None,
+        };
+        let log_pick = |app: &Self| {
+            app.log_search_event(SearchEvent::Enter { index: app.sel, row }, &app.rows);
+        };
         let hwnd = self.hwnd;
-        match &row.action {
+        if let Some(it) = item.as_ref().filter(|it| it.kind == Kind::System) {
+            let Some(a) = SysAction::from_id(&it.target) else { return };
+            if let Some(id) = a.pending_confirmation(self.confirm.as_deref()) {
+                // 1回目のEnter: 確かめる文を出す(K7)
+                self.confirm = Some(id.to_string());
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return;
+            }
+            log_pick(self);
+            self.confirm = None;
+            // 先に窓を隠してから(ロックやスリープの前に)
+            let key = row.learn_key.clone();
+            self.finish(key);
+            if a == SysAction::HikidashiSettings {
+                self.open_settings();
+                return;
+            }
+            if a == SysAction::RestartHikidashi {
+                self.restart();
+                return;
+            }
+            if a == SysAction::HikidashiManual {
+                self.open_manual(None);
+                return;
+            }
+            if let Err(e) = actions::system(a, hwnd) {
+                storage::log(&e);
+            }
+            return;
+        }
+        log_pick(self);
+        let cfg = self.config.clone();
+        match action {
             // 履歴の1件: 貼る
             Action::Clip(id) => {
                 self.paste_clip(*id);
@@ -2590,15 +2688,8 @@ impl App {
                 return;
             }
             // `? alias`の1行(K91): 文字を取るものは続きを待ち, 取らないものはキーワードを打って`Enter`したのと同じものを開く
-            Action::Alias { keyword, query, then, .. } => {
-                if *query {
-                    let t = format!("{keyword} ");
-                    self.fill(&t);
-                } else {
-                    let mut inner = row.clone();
-                    inner.action = (**then).clone();
-                    self.run_row(&inner, admin);
-                }
+            Action::Alias { keyword, .. } => {
+                self.fill(&format!("{keyword} "));
                 return;
             }
             // スクリプト: 窓は閉じずに動かして, 出力を行にする
@@ -2614,9 +2705,9 @@ impl App {
             Action::Copy(s) if s.is_empty() => return,
             _ => {}
         }
-        let r: Result<(), String> = match &row.action {
-            Action::Item { source, index } => {
-                let Some(it) = self.item(*source, *index) else { return };
+        let r: Result<(), String> = match action {
+            Action::Item { .. } => {
+                let Some(it) = item else { return };
                 match it.kind {
                     Kind::App => {
                         if admin {
@@ -2638,37 +2729,7 @@ impl App {
                             actions::open_setting(&it.target, &it.args)
                         }
                     }
-                    Kind::System => {
-                        let Some(a) = SysAction::from_id(&it.target) else { return };
-                        if a.needs_confirm() && self.confirm.as_deref() != Some(a.id()) {
-                            // 1回目のEnter: 確かめる文を出す(K7)
-                            self.confirm = Some(a.id().to_string());
-                            unsafe {
-                                let _ = InvalidateRect(Some(self.hwnd), None, false);
-                            }
-                            return;
-                        }
-                        self.confirm = None;
-                        // 先に窓を隠してから(ロックやスリープの前に)
-                        let key = row.learn_key.clone();
-                        self.finish(key);
-                        if a == SysAction::HikidashiSettings {
-                            self.open_settings();
-                            return;
-                        }
-                        if a == SysAction::RestartHikidashi {
-                            self.restart();
-                            return;
-                        }
-                        if a == SysAction::HikidashiManual {
-                            self.open_manual(None);
-                            return;
-                        }
-                        if let Err(e) = actions::system(a, hwnd) {
-                            storage::log(&e);
-                        }
-                        return;
-                    }
+                    Kind::System => return,
                     Kind::Command => {
                         if it.args == "script" {
                             self.start_script(it.data as usize, String::new());
@@ -2692,12 +2753,12 @@ impl App {
                 }
             }
             Action::File { .. } | Action::Path(_) => {
-                let Some(p) = self.row_path(row) else { return };
+                let Some(p) = self.action_path(action) else { return };
                 if !Path::new(&p).exists() && !actions::is_wsl_path(&p) {
                     self.fail(format!("Not found: {p}"));
                     return;
                 }
-                let is_dir = match &row.action {
+                let is_dir = match action {
                     Action::File { table, id } => self.tables.get(*table).map(|t| t.is_dir(*id)),
                     _ => None,
                 };
@@ -2913,12 +2974,25 @@ impl App {
         if items.is_empty() {
             return;
         }
-        self.menu = Some(Menu { title: format!("Actions: {}", row.name), items, sel: 0, row });
+        let search_top = if self.config.debug.search_log {
+            searchlog::snapshot_top(&self.rows)
+        } else {
+            Vec::new()
+        };
+        self.menu = Some(Menu { title: format!("Actions: {}", row.name), items, sel: 0, row, row_index: self.sel, search_top });
         self.layout();
     }
 
-    fn run_menu(&mut self, row: &Row, act: &MenuAct) {
+    fn run_menu(&mut self, menu: Menu, act: &MenuAct) {
         let _d = diag::doing("Tab menu: run");
+        let row = &menu.row;
+        // 一覧に替えるだけは, 窓を閉じない
+        if let MenuAct::OpenWithList = act {
+            let path = self.row_path(row);
+            self.show_open_with_list(menu, path);
+            return;
+        }
+        self.log_search_event(SearchEvent::Enter { index: menu.row_index, row }, &menu.search_top);
         let cfg = self.config.clone();
         let hwnd = self.hwnd;
         // 履歴から消すだけは, 窓を閉じずに一覧を作り直す
@@ -2943,11 +3017,6 @@ impl App {
             return;
         }
         let path = self.row_path(row);
-        // 一覧に替えるだけは, 窓を閉じない
-        if let MenuAct::OpenWithList = act {
-            self.show_open_with_list(row, path);
-            return;
-        }
         let item = match &row.action {
             Action::Item { source, index } => self.item(*source, *index),
             _ => None,
@@ -3048,7 +3117,7 @@ impl App {
 
     /// メニューの中身を, そのファイルの拡張子に関連付いたアプリの一覧にする.
     /// 既定のアプリが先頭, おすすめが続き, 最後に`Choose another app…`
-    fn show_open_with_list(&mut self, row: &Row, path: Option<String>) {
+    fn show_open_with_list(&mut self, mut menu: Menu, path: Option<String>) {
         use icons::glyph as g;
         let Some(p) = path else { return };
         let list = match shellmenu::open_with_handlers(&p) {
@@ -3061,7 +3130,10 @@ impl App {
         let mut items: Vec<MenuItem> = list.iter().enumerate().map(|(i, h)| MenuItem { label: h.name.clone(), glyph: g::OPEN, act: MenuAct::AssocInvoke(i) }).collect();
         items.push(MenuItem { label: "Choose another app…".into(), glyph: g::SETTING, act: MenuAct::ChooseApp });
         self.assoc = list;
-        self.menu = Some(Menu { title: format!("Open with: {}", row.name), items, sel: 0, row: row.clone() });
+        menu.title = format!("Open with: {}", menu.row.name);
+        menu.items = items;
+        menu.sel = 0;
+        self.menu = Some(menu);
         self.layout();
     }
 
@@ -3263,7 +3335,7 @@ impl App {
                     let _ = SetForegroundWindow(prev);
                 }
             }
-            self.hide();
+            self.dismiss();
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_SELECTION, 150, None);
             }
@@ -3657,7 +3729,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                         let title: String = String::from_utf16_lossy(&buf[..n]).chars().take(60).collect();
                         storage::log(&format!("hide: another window came to the front {} ms after showing ('{title}', class {})", app.stats.shown_at.map_or(0, |t| t.elapsed().as_millis()), dark::class_name(to)));
                     }
-                    app.hide();
+                    app.dismiss();
                 }
                 None
             }

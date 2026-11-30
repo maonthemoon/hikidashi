@@ -32,6 +32,10 @@ fn norm(q: &str) -> String {
 }
 
 impl Learn {
+    pub fn query_count(&self) -> usize {
+        self.by_query.len()
+    }
+
     /// `query`で`key`の項目を選んだことを覚える. `now`はUNIX時刻(秒).
     pub fn record(&mut self, query: &str, key: &str, now: u64) {
         let q = norm(query);
