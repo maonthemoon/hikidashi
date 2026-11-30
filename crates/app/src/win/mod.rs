@@ -3097,6 +3097,7 @@ impl App {
                 3 => system::set_autostart(!system::autostart_enabled(), &self.exe_path),
                 4 => {
                     self.rebuild_wait = Some(self.shared.user_scans.load(std::sync::atomic::Ordering::Relaxed));
+                    self.shared.rebuild_full.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.shared.rebuild.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 5 => self.open_settings(),

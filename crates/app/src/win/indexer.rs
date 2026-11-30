@@ -35,12 +35,17 @@ pub const STATUS_DICT: usize = 3;
 
 /// 窓と裏のスレッドで共有するもの
 pub struct Shared {
+    /// Box, WSLの索引. `SLOT_USER`の場所は使わない(ユーザーフォルダーは`user_tables`)
     pub tables: Mutex<[Option<Arc<FileTable>>; 3]>,
+    /// ユーザーフォルダーなど検索するフォルダーの索引. 根ごとに1つ(K90)
+    pub user_tables: Mutex<Vec<Arc<FileTable>>>,
     pub apps: Mutex<Option<Vec<Item>>>,
     /// 状態の表示(例: `Indexing files… 12,345`)
     pub status: Mutex<[String; 4]>,
-    /// 手動で作り直す(トレイの`Rebuild index`)
+    /// 作り直す(設定の変更と, トレイの`Rebuild index`)
     pub rebuild: AtomicU64,
+    /// トレイの`Rebuild index`: ユーザーフォルダーの索引を全部作り直す. 設定の変更では, 根と除く設定が同じ一覧はそのまま使う(K90)
+    pub rebuild_full: AtomicBool,
     /// ユーザーフォルダーの索引を作り終えた回数(手動の作り直しが終わったことを窓に知らせる)
     pub user_scans: AtomicU64,
     pub config: Mutex<Config>,
@@ -73,9 +78,11 @@ impl Shared {
     pub fn new(config: Config) -> Arc<Shared> {
         Arc::new(Shared {
             tables: Mutex::new([None, None, None]),
+            user_tables: Mutex::new(Vec::new()),
             apps: Mutex::new(None),
             status: Mutex::new(Default::default()),
             rebuild: AtomicU64::new(0),
+            rebuild_full: AtomicBool::new(false),
             user_scans: AtomicU64::new(0),
             config: Mutex::new(config),
             quit: AtomicBool::new(false),
@@ -90,11 +97,16 @@ impl Shared {
     }
 
     pub fn snapshot(&self) -> Vec<Arc<FileTable>> {
-        self.tables.lock().unwrap().iter().flatten().cloned().collect()
+        let mut v = self.user_tables.lock().unwrap().clone();
+        v.extend(self.tables.lock().unwrap().iter().flatten().cloned());
+        v
     }
 
     /// 検索に使う索引(1つ). Boxは`bx `, WSLは`w `のときだけ(K20, K24). ふだんはユーザーフォルダー
     pub fn snapshot_slot(&self, slot: usize) -> Vec<Arc<FileTable>> {
+        if slot == SLOT_USER {
+            return self.user_tables.lock().unwrap().clone();
+        }
         self.tables.lock().unwrap()[slot].iter().cloned().collect()
     }
 
@@ -187,23 +199,6 @@ pub fn box_dir(cfg: &Config) -> Option<PathBuf> {
 /// 場所で除くフォルダー(K16)
 fn skip_dirs(cfg: &Config) -> Vec<PathBuf> {
     cfg.files.skip_dirs.iter().filter(|d| !d.trim().is_empty()).map(|d| PathBuf::from(expand(d))).collect()
-}
-
-fn scan_user(shared: &Shared, cfg: &Config) -> FileTable {
-    let mut t = FileTable::new('\\');
-    let ex = Excludes::new(&cfg.files.exclude);
-    let mut skip: Vec<PathBuf> = box_dir(cfg).into_iter().collect();
-    skip.extend(skip_dirs(cfg));
-    let never = AtomicBool::new(false);
-    for r in &cfg.files.roots {
-        let root = PathBuf::from(expand(r));
-        if root.is_dir() {
-            scan_into(&mut t, &root, &ex, &skip, &never);
-        }
-    }
-    t.shrink();
-    let _ = shared;
-    t
 }
 
 /// 変更の通知を待つ. `paths`のどれかが変わるか`timeout`が過ぎたら返る. 変わったらtrue
@@ -362,85 +357,167 @@ fn relevant(rel: &str, ex: &Excludes, skip_rel: &[String]) -> bool {
     !rel.split('\\').any(|part| ex.contains(part))
 }
 
-/// ユーザーフォルダー: 作ったあと変更を監視し, 落ち着いたら(0.5秒)作り直す.
-/// 作り直しの間隔は, 前回かかった時間の3倍(1秒〜60秒). 件数が少なければすぐ, 多ければ間を空ける.
+/// ユーザーフォルダーなど: 根ごとに別のスレッドで一覧を作り, 変更を監視し, 落ち着いたら(0.5秒)その根だけ作り直す(K90).
+/// 作り直しの間隔は, その根の前回かかった時間の3倍(1秒〜60秒). 件数が少なければすぐ, 多ければ間を空ける.
 fn rescan_gap(took: Duration) -> Duration {
     (took * 3).clamp(Duration::from_secs(1), Duration::from_secs(60))
 }
 
+/// 検索するフォルダー1つ分の索引(K90)
+struct RootState {
+    /// 根と除く設定. 設定が変わっても同じなら, 一覧をそのまま使う
+    key: String,
+    table: Mutex<Option<Arc<FileTable>>>,
+    /// 前回作るのにかかった時間(作り直しの間隔に使う)
+    took: Mutex<Duration>,
+    /// 作り終えたか(まだなら作り始める)
+    ready: AtomicBool,
+    /// 作っている間`Indexing your folder…`を出すか. 初めて作るときと手動の作り直しだけ出し, 変更での作り直しでは出さない
+    show_status: bool,
+}
+
+/// 設定1回分の索引の組. 設定が変わったら`cancel`を立てて作り直す
+struct UserGen {
+    roots: Vec<Arc<RootState>>,
+    cancel: AtomicBool,
+    /// 全部の根を作り終えたことを`user_scans`で知らせたか
+    counted: AtomicBool,
+}
+
+/// 根ごとの一覧を並べて窓に渡し, 状態の表示を直す. 取り消した組からは渡さない
+fn publish_user(shared: &Shared, gen: &UserGen, hwnd: Hwnd) {
+    {
+        let mut tables = shared.user_tables.lock().unwrap();
+        if gen.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        *tables = gen.roots.iter().filter_map(|r| r.table.lock().unwrap().clone()).collect();
+        let busy = gen.roots.iter().any(|r| r.show_status && !r.ready.load(Ordering::Relaxed));
+        shared.set_status(SLOT_USER, if busy { "Indexing your folder…".into() } else { String::new() });
+    }
+    if gen.roots.iter().all(|r| r.ready.load(Ordering::Relaxed)) && !gen.counted.swap(true, Ordering::Relaxed) {
+        shared.user_scans.fetch_add(1, Ordering::Relaxed);
+    }
+    post(hwnd, WM_APP_INDEX);
+}
+
 fn user_loop(shared: Arc<Shared>, hwnd: Hwnd) {
     let mut last_rebuild = shared.rebuild.load(Ordering::Relaxed);
+    let mut prev: Vec<Arc<RootState>> = Vec::new();
+    let mut full = true;
     loop {
         let cfg = shared.config.lock().unwrap().clone();
-        let t0 = Instant::now();
-        shared.set_status(SLOT_USER, "Indexing your folder…".into());
-        post(hwnd, WM_APP_INDEX);
-        let t = scan_user(&shared, &cfg);
-        storage::log(&format!("user index: {} entries, {:?}, {:.1} MB", t.len(), t0.elapsed(), t.memory() as f64 / 1e6));
-        shared.tables.lock().unwrap()[SLOT_USER] = Some(Arc::new(t));
-        shared.set_status(SLOT_USER, String::new());
-        shared.user_scans.fetch_add(1, Ordering::Relaxed);
-        post(hwnd, WM_APP_INDEX);
-        let gap = rescan_gap(t0.elapsed());
-        let ex = Excludes::new(&cfg.files.exclude);
         let mut skips: Vec<PathBuf> = box_dir(&cfg).into_iter().collect();
         skips.extend(skip_dirs(&cfg));
-        let mut watchers: Vec<(DirWatcher, Vec<String>)> = cfg
-            .files
-            .roots
-            .iter()
-            .map(|r| PathBuf::from(expand(r)))
-            .filter(|p| p.is_dir())
-            .filter_map(|root| {
-                // Boxや除いたフォルダーがこの根の中にあれば, その相対パス(小文字)
-                let root_l = root.to_string_lossy().trim_end_matches('\\').to_lowercase();
-                let rel: Vec<String> = skips
-                    .iter()
-                    .filter_map(|b| {
-                        let l = b.to_string_lossy().trim_end_matches('\\').to_lowercase();
-                        l.strip_prefix(&root_l).and_then(|r| r.strip_prefix('\\')).map(str::to_string)
-                    })
-                    .collect();
-                DirWatcher::new(&root).map(|w| (w, rel))
-            })
-            .collect();
-        let scanned_at = Instant::now();
-        let mut dirty_since: Option<Instant> = None;
-        let mut last_change = Instant::now();
-        // 関係する変更があってから0.5秒静かになったら作り直す. 作り直しは前回からgap以上空ける
+        let ex_key = format!("{:?}|{:?}", cfg.files.exclude, skips);
+        let mut roots = Vec::new();
+        let mut states = Vec::new();
+        for r in &cfg.files.roots {
+            let root = PathBuf::from(expand(r));
+            if !root.is_dir() {
+                continue;
+            }
+            let key = format!("{}|{ex_key}", root.display());
+            let old = prev.iter().find(|p| p.key == key);
+            let table = old.and_then(|p| p.table.lock().unwrap().clone());
+            let took = old.map_or(Duration::ZERO, |p| *p.took.lock().unwrap());
+            states.push(Arc::new(RootState {
+                key,
+                ready: AtomicBool::new(!full && table.is_some()),
+                show_status: full || table.is_none(),
+                table: Mutex::new(table),
+                took: Mutex::new(took),
+            }));
+            roots.push(root);
+        }
+        let gen = Arc::new(UserGen { roots: states, cancel: AtomicBool::new(false), counted: AtomicBool::new(false) });
+        publish_user(&shared, &gen, hwnd);
+        for (i, root) in roots.into_iter().enumerate() {
+            let (shared, gen, skips, exclude) = (shared.clone(), gen.clone(), skips.clone(), cfg.files.exclude.clone());
+            let _ = std::thread::Builder::new()
+                .name(format!("user-index-{i}"))
+                .spawn(move || root_loop(&shared, hwnd, &gen, i, &root, &Excludes::new(&exclude), &skips));
+        }
         loop {
             if shared.quit.load(Ordering::Relaxed) {
+                gen.cancel.store(true, Ordering::Relaxed);
                 return;
             }
             let r = shared.rebuild.load(Ordering::Relaxed);
             if r != last_rebuild {
                 last_rebuild = r;
+                full = shared.rebuild_full.swap(false, Ordering::Relaxed);
                 break;
             }
-            let mut changed = false;
-            if watchers.is_empty() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        gen.cancel.store(true, Ordering::Relaxed);
+        prev = gen.roots.clone();
+    }
+}
+
+/// 根1つ: まだなら作り, 変更を監視し, 関係する変更から0.5秒静かになったら作り直す. 組が取り消されたら終わる
+fn root_loop(shared: &Shared, hwnd: Hwnd, gen: &UserGen, i: usize, root: &Path, ex: &Excludes, skips: &[PathBuf]) {
+    let st = &gen.roots[i];
+    let stop = || gen.cancel.load(Ordering::Relaxed) || shared.quit.load(Ordering::Relaxed);
+    // Boxや除いたフォルダーがこの根の中にあれば, その相対パス(小文字)
+    let root_l = root.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let skip_rel: Vec<String> = skips
+        .iter()
+        .filter_map(|b| {
+            let l = b.to_string_lossy().trim_end_matches('\\').to_lowercase();
+            l.strip_prefix(&root_l).and_then(|r| r.strip_prefix('\\')).map(str::to_string)
+        })
+        .collect();
+    let mut scanned_at = Instant::now();
+    loop {
+        if !st.ready.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let mut t = FileTable::new('\\');
+            scan_into(&mut t, root, ex, skips, &gen.cancel);
+            if stop() {
+                return;
+            }
+            t.shrink();
+            storage::log(&format!("user index: {}: {} entries, {:?}, {:.1} MB", root.display(), t.len(), t0.elapsed(), t.memory() as f64 / 1e6));
+            *st.table.lock().unwrap() = Some(Arc::new(t));
+            *st.took.lock().unwrap() = t0.elapsed();
+            st.ready.store(true, Ordering::Relaxed);
+            publish_user(shared, gen, hwnd);
+            scanned_at = Instant::now();
+        }
+        let gap = rescan_gap(*st.took.lock().unwrap());
+        let mut watcher = DirWatcher::new(root);
+        let mut dirty = false;
+        let mut last_change = Instant::now();
+        loop {
+            if stop() {
+                return;
+            }
+            let Some(w) = watcher.as_mut() else {
+                // 監視できない場所は, 設定の変更か手動の作り直しまで作り直さない
                 std::thread::sleep(Duration::from_millis(500));
-            }
-            let per = Duration::from_millis(500 / watchers.len().max(1) as u64);
-            for (w, skip_rel) in watchers.iter_mut() {
-                match w.wait(per) {
-                    Change::Paths(paths) => {
-                        if paths.iter().any(|p| relevant(p, &ex, skip_rel)) {
-                            changed = true;
-                        }
+                continue;
+            };
+            match w.wait(Duration::from_millis(500)) {
+                Change::Paths(paths) => {
+                    if paths.iter().any(|p| relevant(p, ex, &skip_rel)) {
+                        dirty = true;
+                        last_change = Instant::now();
                     }
-                    Change::Overflow => changed = true,
-                    Change::None => {}
                 }
+                Change::Overflow => {
+                    dirty = true;
+                    last_change = Instant::now();
+                }
+                Change::None => {}
             }
-            if changed {
-                last_change = Instant::now();
-                dirty_since.get_or_insert(last_change);
-            }
-            if dirty_since.is_some() && last_change.elapsed() >= Duration::from_millis(500) && scanned_at.elapsed() >= gap {
+            if dirty && last_change.elapsed() >= Duration::from_millis(500) && scanned_at.elapsed() >= gap {
                 break;
             }
         }
+        drop(watcher.take());
+        st.ready.store(false, Ordering::Relaxed);
     }
 }
 

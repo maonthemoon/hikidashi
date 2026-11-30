@@ -1340,7 +1340,7 @@ git clone https://github.com/maonthemoon/hikidashi.git</code></pre>
             </tbody>
           </table>
         </div>
-        <p>ウィンドウの一番下には, 索引を作っている間の<code>Indexing your folder…</code>や, エラー(赤)が出ます.</p>
+        <p>ウィンドウの一番下には, 索引を初めて作っている間の<code>Indexing your folder…</code>や, エラー(赤)が出ます.</p>
 
         <h2 id="prefix">種類を絞る</h2>
         <p>先頭に1〜2文字と空白を打つと, その種類だけを探します. 入力欄の左に<code>file</code>などの印が出ます.</p>
@@ -1771,7 +1771,7 @@ export function search(query) {
           <table>
             <thead><tr><th>対象</th><th>作り直すとき</th></tr></thead>
             <tbody>
-              <tr><td>ユーザーフォルダー(<code>%USERPROFILE%</code>)</td><td>変更を見張り, 変わってから0.5秒たったら作り直す(ファイルが多いと, 作り直しの間を空ける)</td></tr>
+              <tr><td>ユーザーフォルダー(<code>%USERPROFILE%</code>)</td><td>検索するフォルダーごとに変更を見張り, 変わってから0.5秒たったら, 変わったフォルダーの索引だけを作り直す(ファイルが多いと, 作り直しの間を空ける)</td></tr>
               <tr><td>Box(Box Driveの手元のデータ<code>sync.db</code>から読む. フォルダーは見に行かない)</td><td>Box Driveのデータが変わったとき(最短5分おき). 起動した直後は下に<code>Reading Box Drive…</code></td></tr>
               <tr><td>WSLのホーム</td><td><code>w </code>を打ったとき(前に読んでから5分たっていれば)</td></tr>
               <tr><td>アプリ(スタートメニュー, デスクトップのアプリのショートカット, ストアアプリ. スタートアップ, 説明書, Webページ, インストーラーは入れない)</td><td>スタートメニューかデスクトップが変わったとき</td></tr>
@@ -1781,7 +1781,7 @@ export function search(query) {
         <ul>
           <li><code>AppData</code>, <code>node_modules</code>, <code>.git</code>などは索引に入れません(<a href="#settings">設定</a>の<code>Search</code>で変えられる). シンボリックリンクとジャンクションの先もたどりません.</li>
           <li>すぐ作り直したいときは, タスクトレイのメニューの<code>Rebuild index</code>を押します. 終わると, ウィンドウの一番下に<code>Index rebuilt: 3,667 files</code>のように出ます.</li>
-          <li>索引を作っている間は, ウィンドウの一番下に<code>Indexing your folder…</code>などと出ます. 最初の索引ができるまでは, ファイルとフォルダーが出ないことがあります.</li>
+          <li>索引を初めて作っている間と<code>Rebuild index</code>の間は, ウィンドウの一番下に<code>Indexing your folder…</code>などと出ます. 最初の索引ができるまでは, ファイルとフォルダーが出ないことがあります. 変更を受けて作り直すときは出ません(作り直している間も, 前の索引で探せます).</li>
         </ul>
         <p>入力欄に<code>:stats</code>と打つと, ファイルの件数, 索引とHikidashi全体のメモリ, 最後の検索と表示にかかった時間が出ます. <kbd>Enter</kbd>で全部コピーします.</p>
 
