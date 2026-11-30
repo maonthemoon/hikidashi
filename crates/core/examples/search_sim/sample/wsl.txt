@@ -1,0 +1,1 @@
+\\wsl.localhost\Linux\home\sample\guide.pdf

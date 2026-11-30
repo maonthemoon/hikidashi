@@ -33,3 +33,4 @@ pub mod calendar;
 pub mod recent;
 pub mod scripts;
 pub mod selection;
+pub mod sim;

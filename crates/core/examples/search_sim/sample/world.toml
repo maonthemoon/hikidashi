@@ -1,0 +1,27 @@
+now = 1764547200
+config = '''
+[alias]
+pwpt = "PowerPoint"
+
+[prefix]
+box = "box"
+
+[[command]]
+name = "b0_pac"
+folder = 'D:\work\PAC_tools'
+'''
+apps = [
+    { name = "PowerPoint", target = 'C:\Apps\PowerPoint.lnk', keys = ["powerpnt"] },
+]
+bookmarks = [
+    { name = "Search guide", target = "https://example.invalid/search", keys = ["guide"] },
+]
+learn = """
+q\tmemo\tpath:d:\\work\\meeting_memo.xlsx
+u\tpath:d:\\work\\meeting_memo.xlsx\t1\t1764547200
+"""
+
+[files]
+user = "user.txt"
+box = "box.txt"
+wsl = "wsl.txt"

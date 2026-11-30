@@ -81,6 +81,11 @@ impl FileTable {
         self.flags[id as usize] & FLAG_DIR != 0
     }
 
+    #[cfg(test)]
+    pub(crate) fn modified_time(&self, id: u32) -> u32 {
+        self.mtime[id as usize]
+    }
+
     pub fn parent(&self, id: u32) -> Option<u32> {
         let p = self.parent[id as usize];
         (p != NO_PARENT).then_some(p)

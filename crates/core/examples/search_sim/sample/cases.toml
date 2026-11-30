@@ -1,0 +1,91 @@
+world = "world.toml"
+
+[[case]]
+id = "migemo"
+spec = "B3"
+input = "kaigi"
+expect = [{ rank = 1, name = "定例会議.xlsx" }]
+
+[[case]]
+id = "migemo-before-dictionary"
+spec = "B3"
+input = "kaigi"
+dict = false
+expect = [{ absent = "定例会議.xlsx" }]
+
+[[case]]
+id = "app-alias"
+spec = "J6"
+input = "a pwpt"
+expect = [{ rank = 1, name = "PowerPoint" }, { tag = "app", name = "PowerPoint" }]
+
+[[case]]
+id = "pdf-glob"
+spec = "K62"
+input = "*.pdf"
+expect = [{ within = 8, name = "guide.pdf", path = 'D:\work' }, { count_max = 1 }]
+
+[[case]]
+id = "excel-filter"
+spec = "K62"
+input = "kind:excel 見積"
+expect = [{ rank = 1, name = "見積.xlsx" }, { absent = "見積.txt" }]
+
+[[case]]
+id = "folder-alias"
+spec = "K71"
+input = "b0"
+expect = [
+    { rank = 1, name = "PAC_tools", path = 'D:\work\PAC_tools' },
+    { tag = "folder", name = "PAC_tools" },
+    { unique = "PAC_tools" },
+]
+
+[[case]]
+id = "pasted-folder"
+spec = "H1, K9"
+input = 'D:\work\PAC_tools'
+expect = [
+    { rank = 1, name = "PAC_tools", path = 'D:\work\PAC_tools' },
+    { tag = "folder", name = "PAC_tools" },
+]
+
+[[case]]
+id = "alias-list"
+spec = "K91"
+input = "alias pwpt"
+expect = [{ rank = 1, name = "pwpt → PowerPoint" }]
+
+[[case]]
+id = "learned-first"
+spec = "B4"
+input = "memo"
+expect = [{ rank = 1, name = "meeting_memo.xlsx" }, { order = ["meeting_memo.xlsx", "memo.txt"] }]
+
+[[case]]
+id = "without-learning"
+spec = "B4"
+input = "memo"
+learn = ""
+expect = [{ rank = 1, name = "memo.txt" }]
+
+[[case]]
+id = "box-recent-pdf"
+spec = "K20, K62"
+input = "box *.pdf modified:2d"
+now_offset_days = 1
+expect = [{ rank = 1, name = "guide.pdf", path = 'D:\Box\guide.pdf' }, { count_max = 1 }]
+
+[[case]]
+id = "wsl-pdf"
+spec = "K24"
+input = "w *.pdf"
+expect = [{ rank = 1, name = "guide.pdf", path = '\\wsl.localhost\Linux\home\sample' }, { count_max = 1 }]
+
+[[case]]
+id = "known-ng-example"
+spec = "B3"
+input = "kaigi"
+dict = false
+known_ng = "Example of an expected failure: kanji needs the dictionary."
+expect = [{ rank = 1, name = "定例会議.xlsx" }]
