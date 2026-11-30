@@ -139,6 +139,8 @@ pub enum MenuAct {
     Kill,
     ChatGpt,
     Google,
+    /// 設定画面のAliasesを開く(`? alias`の行. K91)
+    EditAliases,
 }
 
 pub struct Menu {
@@ -456,7 +458,7 @@ impl App {
                     plugins.push(help::help_row(k, &s.title, &s.stem, "script"));
                 }
             }
-            return help::rows(&self.config, &self.system, plugins, words);
+            return help::rows(&self.config, &help::HelpSources { system: &self.system, apps: &self.apps, commands: &self.commands }, plugins, words);
         }
         let prep = Prepared::new(text.trim(), self.dict.get());
         let mut rows = self.with_ctx(tables, |ctx| router::build_for_mode(mode, text, ctx, &prep, hits));
@@ -2446,6 +2448,8 @@ impl App {
         let mut mode = self.mode;
         let t = if let Action::Fill(t) = &row.action {
             Some(t.clone())
+        } else if let Action::Alias { keyword, query, .. } = &row.action {
+            Some(if *query { format!("{keyword} ") } else { keyword.clone() })
         } else if matches!(row.action, Action::Manual(_)) {
             return;
         } else if self.ext.view {
@@ -2471,7 +2475,7 @@ impl App {
         let Some(t) = t.filter(|t| *t != text) else { return };
         self.mode = mode;
         // `?`の一覧などのキーワードは左の印にする(K62)
-        if matches!(row.action, Action::Fill(_)) {
+        if matches!(row.action, Action::Fill(_) | Action::Alias { .. }) {
             self.fill(&t);
             return;
         }
@@ -2592,6 +2596,18 @@ impl App {
                 self.fill(&t);
                 return;
             }
+            // `? alias`の1行(K91): 文字を取るものは続きを待ち, 取らないものはキーワードを打って`Enter`したのと同じものを開く
+            Action::Alias { keyword, query, then } => {
+                if *query {
+                    let t = format!("{keyword} ");
+                    self.fill(&t);
+                } else {
+                    let mut inner = row.clone();
+                    inner.action = (**then).clone();
+                    self.run_row(&inner, admin);
+                }
+                return;
+            }
             // スクリプト: 窓は閉じずに動かして, 出力を行にする
             Action::ScriptRun { script, arg } => {
                 self.start_script(*script, arg.clone());
@@ -2640,6 +2656,11 @@ impl App {
                             return;
                         }
                         self.confirm = None;
+                        // エイリアスの一覧に入る(K91). 窓は隠さない
+                        if a == SysAction::AliasList {
+                            self.fill("? alias ");
+                            return;
+                        }
                         // 先に窓を隠してから(ロックやスリープの前に)
                         let key = row.learn_key.clone();
                         self.finish(key);
@@ -2881,6 +2902,9 @@ impl App {
                 items.push(mi("Open in Outlook", g::CALENDAR, MenuAct::Open));
                 items.push(mi("Copy", g::COPY, MenuAct::CopyText(copy.clone())));
             }
+            Action::Alias { .. } => {
+                items.push(mi("Edit in settings", g::SETTING, MenuAct::EditAliases));
+            }
             Action::ScriptRun { .. } | Action::Fill(_) | Action::Manual(_) => {}
             Action::BoxUrl { url, .. } => {
                 items.push(mi("Open in browser", g::GLOBE, MenuAct::Open));
@@ -2917,6 +2941,11 @@ impl App {
         }
         if let MenuAct::SnapOpen(input) = act {
             self.open_snapshot(input);
+            return;
+        }
+        if let MenuAct::EditAliases = act {
+            self.finish(None);
+            settings::open_section(self.settings_args(), "Aliases");
             return;
         }
         let path = self.row_path(row);

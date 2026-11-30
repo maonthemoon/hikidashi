@@ -7,7 +7,7 @@ use crate::router::{self, Action, Icon, Mode, Row, Source, Sym};
 const COMMAND_ICON: Icon = Icon::Kind(Kind::Command);
 
 /// 右端をキーワードのタグにする行の種類(K74)
-const KEYWORD_TAGS: [&str; 4] = ["keyword", "command", "extension", "script"];
+const KEYWORD_TAGS: [&str; 5] = ["keyword", "command", "extension", "script", "alias"];
 
 /// キーワードの行なら, 右端のタグに出すキーワード(`cal`など)と, 後ろに空白を打つか(画面の側で印にする. K74).
 /// `{q}`のないエイリアスは空白を打たずに使うので, 印を付けない(K85)
@@ -17,6 +17,7 @@ pub fn keyword_chip(row: &Row) -> Option<(&str, bool)> {
     }
     match &row.action {
         Action::Fill(k) => Some(k.trim_end()).filter(|k| !k.is_empty()).map(|kw| (kw, k.ends_with(' '))),
+        Action::Alias { keyword, query, .. } => Some((keyword.as_str(), *query)),
         _ => None,
     }
 }
@@ -205,24 +206,93 @@ fn key_entries(cfg: &Config) -> impl Iterator<Item = Entry> + '_ {
     })
 }
 
-/// ?の一覧を表示順に作り, 全部の語がいずれかの欄に含まれる行を残す.
-pub fn rows(cfg: &Config, system: &Catalog, plugins: Vec<Entry>, words: &str) -> Vec<Row> {
+/// `?`の一覧の材料. `apps`と`commands`は`? alias`(K91)で, エイリアスの行から開くものを引くのに使う
+pub struct HelpSources<'a> {
+    pub system: &'a Catalog,
+    pub apps: &'a Catalog,
+    pub commands: &'a Catalog,
+}
+
+/// `? alias`のときに, `alias`より後ろの語. `alias`, `aliases`, `エイリアス`で始まらなければNone(K91)
+fn alias_words(words: &str) -> Option<&str> {
+    let mut it = words.splitn(2, char::is_whitespace);
+    let first = it.next()?;
+    ["alias", "aliases", "エイリアス"].iter().any(|w| first.eq_ignore_ascii_case(w)).then(|| it.next().unwrap_or("").trim())
+}
+
+/// 自作コマンドの行のアイコン(種類ごと)
+fn command_icon(c: &crate::config::Command) -> Icon {
+    match c.target().map(|(k, _)| k).unwrap_or(crate::config::CommandKind::Run) {
+        crate::config::CommandKind::Url => Icon::Symbol(Sym::Globe),
+        crate::config::CommandKind::Run => COMMAND_ICON,
+        crate::config::CommandKind::File => Icon::Kind(Kind::File),
+        // `Icon::Kind(Kind::Folder)`はWindowsの色付きのフォルダーになるので, 線のアイコンにそろえる(確認18のH2)
+        crate::config::CommandKind::Folder => Icon::Symbol(Sym::Files),
+    }
+}
+
+/// 自分で登録したエイリアスの行(K91). 設定画面の`Aliases`と同じ順(アプリの別名, そのあとWebページ, コマンド, ファイル, フォルダー).
+/// `Enter`は, 文字を取るものなら入力欄を`keyword `にし, 取らないものはキーワードを打って`Enter`したのと同じものを開く
+fn alias_entries(cfg: &Config, src: &HelpSources) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for (word, target) in &cfg.alias {
+        let found = src.apps.items.iter().position(|it| it.name.eq_ignore_ascii_case(target));
+        let (then, icon, learn, sub) = match found {
+            Some(i) => {
+                let r = router::catalog_row(Source::Apps, i, &src.apps.items[i]);
+                (r.action, r.icon, r.learn_key, "App alias".to_string())
+            }
+            None => (Action::Fill(word.clone()), Icon::Kind(Kind::App), None, "App alias · the app was not found".to_string()),
+        };
+        let mut e = Entry::new(&format!("{word} → {target}"), &sub, "alias", icon, Action::Alias { keyword: word.clone(), query: false, then: Box::new(then) }, word);
+        e.row.learn_key = learn;
+        out.push(e);
+    }
+    for (i, c) in cfg.command.iter().enumerate() {
+        let title = c.title.as_deref().unwrap_or(&c.name);
+        let what = c.target().map(|(_, w)| w).unwrap_or("");
+        let query = c.takes_query();
+        let (then, learn) = match src.commands.items.get(i).filter(|_| !query) {
+            Some(it) => {
+                let r = router::catalog_row(Source::Commands, i, it);
+                (r.action, r.learn_key)
+            }
+            None => (Action::Fill(format!("{} ", c.name)), None),
+        };
+        let mut e = Entry::new(title, what, "alias", command_icon(c), Action::Alias { keyword: c.name.clone(), query, then: Box::new(then) }, &c.name);
+        e.row.learn_key = learn;
+        out.push(e);
+    }
+    out
+}
+
+/// 行が1つもないときの案内の1行
+fn notice_row(name: &str, sub: &str) -> Row {
+    Entry::new(name, sub, "", Icon::Symbol(Sym::Search), Action::Copy(String::new()), "").row
+}
+
+/// ?の一覧を表示順に作り, 全部の語がいずれかの欄に含まれる行を残す. `? alias`なら自分で登録したエイリアスだけ(K91)
+pub fn rows(cfg: &Config, src: &HelpSources, plugins: Vec<Entry>, words: &str) -> Vec<Row> {
+    if let Some(rest) = alias_words(words) {
+        let entries = alias_entries(cfg, src);
+        if entries.is_empty() {
+            return vec![notice_row("No aliases yet", "Add them in Settings > Aliases")];
+        }
+        let words: Vec<String> = rest.split_whitespace().map(str::to_lowercase).collect();
+        let rows: Vec<Row> = entries.into_iter().filter(|entry| entry.matches(&words)).map(|entry| entry.row).collect();
+        return if rows.is_empty() { vec![notice_row("No matching alias", "Clear the words after ? alias to see all")] } else { rows };
+    }
+    let system = src.system;
     let mut entries = keyword_entries(cfg);
     for c in &cfg.command {
         let title = c.title.as_deref().unwrap_or(&c.name);
-        let (kind, what) = c.target().unwrap_or((crate::config::CommandKind::Run, ""));
+        let (_, what) = c.target().unwrap_or((crate::config::CommandKind::Run, ""));
         let mut entry = help_row(&c.name, title, what, "command");
         if !c.takes_query() {
             // `{q}`がなければ名前だけで使うので, 空白を足さずに入れる(K85)
             entry.row.action = Action::Fill(c.name.clone());
         }
-        entry.row.icon = match kind {
-            crate::config::CommandKind::Url => Icon::Symbol(Sym::Globe),
-            crate::config::CommandKind::Run => COMMAND_ICON,
-            crate::config::CommandKind::File => Icon::Kind(Kind::File),
-            // `Icon::Kind(Kind::Folder)`はWindowsの色付きのフォルダーになるので, 線のアイコンにそろえる(確認18のH2)
-            crate::config::CommandKind::Folder => Icon::Symbol(Sym::Files),
-        };
+        entry.row.icon = command_icon(c);
         entries.push(entry);
     }
     entries.extend(plugins);
@@ -239,14 +309,7 @@ pub fn rows(cfg: &Config, system: &Catalog, plugins: Vec<Entry>, words: &str) ->
     let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
     let rows: Vec<Row> = entries.into_iter().filter(|entry| entry.matches(&words)).map(|entry| entry.row).collect();
     if rows.is_empty() {
-        vec![Entry::new(
-            "No matching help",
-            "Clear the words after ? to see everything",
-            "",
-            Icon::Symbol(Sym::Search),
-            Action::Copy(String::new()),
-            "",
-        ).row]
+        vec![notice_row("No matching help", "Clear the words after ? to see everything")]
     } else {
         rows
     }
@@ -306,15 +369,45 @@ mod tests {
     }
 
     #[test]
+    fn alias_list_k91() {
+        let cfg = Config::parse("[alias]\nppt = \"PowerPoint\"\nxx = \"Missing\"\n[[command]]\nname = \"tracker\"\ntitle = \"Open an issue\"\nurl = \"https://tracker.example.com/{q}\"\n[[command]]\nname = \"mitsumori\"\nfile = 'C:\\m.xlsx'\n").unwrap();
+        let apps = Catalog::new(vec![crate::catalog::Item::new(Kind::App, "PowerPoint", "", r"C:\pp.exe")]);
+        let cmds = Catalog::new(router::command_items(&cfg));
+        let sys = Catalog::new(vec![]);
+        let src = HelpSources { system: &sys, apps: &apps, commands: &cmds };
+        let all = rows(&cfg, &src, vec![], "alias");
+        assert_eq!(names(&all), ["ppt → PowerPoint", "xx → Missing", "Open an issue", "mitsumori"]);
+        assert!(all.iter().all(|r| r.tag == "alias"));
+        // アプリの別名: Enterでそのアプリ. 見つからなければ語を入れるだけ
+        let Action::Alias { query: false, then, .. } = &all[0].action else { panic!("{:?}", all[0].action) };
+        assert_eq!(**then, Action::Item { source: Source::Apps, index: 0 });
+        let Action::Alias { then, .. } = &all[1].action else { panic!() };
+        assert_eq!(**then, Action::Fill("xx".into()));
+        // 文字を取るものは続きを待つ. 取らないものはすぐ開く. 右端はキーワード
+        assert!(matches!(&all[2].action, Action::Alias { keyword, query: true, .. } if keyword == "tracker"));
+        let Action::Alias { query: false, then, .. } = &all[3].action else { panic!() };
+        assert_eq!(**then, Action::Path(r"C:\m.xlsx".into()));
+        assert_eq!(keyword_chip(&all[2]), Some(("tracker", true)));
+        assert_eq!(keyword_chip(&all[3]), Some(("mitsumori", false)));
+        // 続けた語で絞る. エイリアスやaliasesでも同じ
+        assert_eq!(names(&rows(&cfg, &src, vec![], "エイリアス mitsu")), ["mitsumori"]);
+        assert_eq!(names(&rows(&cfg, &src, vec![], "Aliases ppt")), ["ppt → PowerPoint"]);
+        assert_eq!(names(&rows(&cfg, &src, vec![], "alias zzz")), ["No matching alias"]);
+        assert_eq!(names(&rows(&Config::default(), &src, vec![], "alias")), ["No aliases yet"]);
+        // `aliasx`は今までどおり?の一覧の絞り込み
+        assert_eq!(alias_words("aliasx"), None);
+    }
+
+    #[test]
     fn all_rows_in_display_order() {
         let rows = build(&Config::default(), "?");
-        assert_eq!(rows.len(), 67);
+        assert_eq!(rows.len(), 68);
         for (range, tag) in [
             (0..12, "keyword"),
-            (12..22, "system"),
-            (22..35, "calc"),
-            (35..57, "syntax"),
-            (57..67, "key"),
+            (12..23, "system"),
+            (23..36, "calc"),
+            (36..58, "syntax"),
+            (58..68, "key"),
         ] {
             assert!(rows[range].iter().all(|row| row.tag == tag));
         }
@@ -358,7 +451,7 @@ mod tests {
         assert_eq!(kind.len(), 12);
         assert!(kind.iter().all(|row| row.name.starts_with("kind:")));
         assert_eq!(names(&build(&cfg, "? ロック")), ["Lock"]);
-        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[12..22]);
+        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[12..23]);
         assert_eq!(names(&build(&cfg, "? SYSTEM ロック\tSCREEN LOC")), ["Lock"]);
 
         let missing = build(&cfg, "? zzz");
@@ -388,7 +481,8 @@ mod tests {
             "[[command]]\nname = 'est'\nfile = 'C:\\\\work\\\\est.xlsx'\n",
             "[[command]]\nname = 'dl'\nfolder = '%USERPROFILE%\\\\Downloads'\n",
         )).unwrap();
-        let all = rows(&cfg, &Catalog::new(vec![]), vec![], "");
+        let none = Catalog::new(vec![]);
+        let all = rows(&cfg, &HelpSources { system: &none, apps: &none, commands: &none }, vec![], "");
         let chip = |name: &str| {
             let row = all.iter().find(|r| r.name == name).unwrap();
             (row.action.clone(), keyword_chip(row).map(|(k, s)| (k.to_string(), s)))
@@ -408,9 +502,11 @@ mod tests {
             help_row("mipi", "MIPI", "MIPI command", "extension"),
             help_row("wiki", "Wiki", "Local notes", "script"),
         ];
-        let all = rows(&cfg, &system, plugins(), "");
+        let none = Catalog::new(vec![]);
+        let src = HelpSources { system: &system, apps: &none, commands: &none };
+        let all = rows(&cfg, &src, plugins(), "");
         assert_eq!(names(&all[12..16]), ["jira", "MIPI", "Wiki", "Lock"]);
-        let filtered = rows(&cfg, &system, plugins(), "script NOTES");
+        let filtered = rows(&cfg, &src, plugins(), "script NOTES");
         assert_eq!(names(&filtered), ["Wiki"]);
         assert_eq!(filtered[0].action, Action::Fill("wiki ".into()));
     }
@@ -457,7 +553,7 @@ mod tests {
         let manual = include_str!("../../../docs/manual.html");
         let mut cfg = Config::default();
         let all = build(&cfg, "?");
-        for row in &all[57..] {
+        for row in &all[58..] {
             let Action::Manual(id) = &row.action else { panic!("{}: {:?}", row.name, row.action) };
             assert!(manual.contains(&format!("id=\"{id}\"")), "{id}");
         }

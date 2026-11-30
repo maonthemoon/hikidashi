@@ -124,6 +124,9 @@ pub enum Action {
     ScriptLine(String),
     /// Outlookの予定(K62). `Enter`でOutlookで開く. `copy`は`→`のメニューのCopyで入れる1行
     Appointment { entry_id: String, copy: String },
+    /// 自分で登録したエイリアスの1件(K91. `? alias`の一覧). `query`なら入力欄を`keyword `にして続きを待つ.
+    /// そうでなければ`then`(キーワードを打って`Enter`したのと同じ動き)を行う
+    Alias { keyword: String, query: bool, then: Box<Action> },
 }
 
 /// アイコンの手がかり(K2). 画面の側でWindowsのアイコンを引く.
@@ -675,7 +678,7 @@ pub fn build_for_mode(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_h
         return vec![];
     }
     if let Some(words) = help::filter_words(mode, text_trim) {
-        return help::rows(ctx.config, ctx.sources.system, vec![], words);
+        return help::rows(ctx.config, &help::HelpSources { system: ctx.sources.system, apps: ctx.sources.apps, commands: ctx.sources.commands }, vec![], words);
     }
     if mode == Mode::Google {
         return vec![google_row(text_trim)];
@@ -792,7 +795,8 @@ mod tests {
     fn help_lists_keywords_and_commands() {
         let mut cfg = Config::parse("[[command]]\nname = \"jira\"\nurl = \"https://jira.example.com/browse/{q}\"\n").unwrap();
         cfg.prefix.wsl = String::new();
-        let rows = help::rows(&cfg, &Catalog::new(builtin::system_items()), vec![], "");
+        let (sys, none) = (Catalog::new(builtin::system_items()), Catalog::new(vec![]));
+        let rows = help::rows(&cfg, &help::HelpSources { system: &sys, apps: &none, commands: &none }, vec![], "");
         assert_eq!(rows[0].name, "Apps");
         assert_eq!(rows[0].sub, "Search only apps");
         assert_eq!(rows[0].action, Action::Fill("a ".into()));
@@ -811,7 +815,8 @@ mod tests {
         assert_eq!(last.action, Action::Fill("jira ".into()));
         assert_eq!((help::keyword_chip(last), last.icon.clone()), (Some(("jira", true)), Icon::Symbol(Sym::Globe)));
         // キーワードで絞れる
-        let snap = help::rows(&cfg, &Catalog::new(vec![]), vec![], "snap");
+        let none = Catalog::new(vec![]);
+        let snap = help::rows(&cfg, &help::HelpSources { system: &none, apps: &none, commands: &none }, vec![], "snap");
         assert_eq!(snap[0].name, "Saved results");
     }
     use crate::builtin;
@@ -1291,6 +1296,10 @@ mod tests {
         for q in ["manual", "マニュアル", "manyuaru"] {
             let (_, rows) = run(&w, q);
             assert_eq!(rows[0].name, "Hikidashi manual", "{q}");
+        }
+        for q in ["alias", "aliases", "エイリアス", "eiriasu"] {
+            let (_, rows) = run(&w, q);
+            assert_eq!(rows[0].name, "Your aliases", "{q}");
         }
     }
 

@@ -804,6 +804,11 @@ pub fn open(a: OpenArgs) {
     open_at(a, 0, None, true);
 }
 
+/// 設定画面をその区分(`Aliases`など)で開く(K91). 開いていれば前に出すだけ
+pub fn open_section(a: OpenArgs, section: &str) {
+    open_at(a, SECTIONS.iter().position(|s| *s == section).unwrap_or(0), None, true);
+}
+
 /// 区分と窓の位置を決めて開く
 fn open_at(a: OpenArgs, section: usize, at: Option<POINT>, activate: bool) {
     if let Some(h) = settings_hwnd() {

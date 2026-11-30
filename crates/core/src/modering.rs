@@ -396,7 +396,8 @@ mod tests {
     #[test]
     fn ring_names_and_icons_match_the_help_rows() {
         let mut cfg = Config::default();
-        let help = crate::help::rows(&cfg, &Catalog::new(vec![]), vec![], "");
+        let none = Catalog::new(vec![]);
+        let help = crate::help::rows(&cfg, &crate::help::HelpSources { system: &none, apps: &none, commands: &none }, vec![], "");
         for keyword in &KEYWORDS {
             cfg.ui.mode_buttons = vec![keyword.key.to_string()];
             let items = ring_items(&cfg, true);
