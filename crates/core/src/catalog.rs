@@ -19,6 +19,17 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// 種類ごとの小さな加点. 同じくらい一致したら, アプリ > フォルダー > ファイル > 設定の順にする.
+    pub(crate) fn search_weight(self) -> i32 {
+        match self {
+            Kind::App => 12,
+            Kind::Command => 6,
+            Kind::Folder => 2,
+            Kind::Bookmark | Kind::File | Kind::Window | Kind::Process => 0,
+            Kind::Setting | Kind::System => -6,
+        }
+    }
+
     /// 行の右端に出す文字(K2, K9). 開く以外のことが起きる種類は動作の名前にする.
     pub fn tag(self) -> &'static str {
         match self {

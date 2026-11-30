@@ -27,6 +27,13 @@ pub struct Learn {
     usage: HashMap<String, Usage>,
 }
 
+/// 入力と検索時刻が同じ候補の加点を引く.
+pub struct LearnBoost<'a> {
+    exact: &'a [String],
+    usage: &'a HashMap<String, Usage>,
+    now: u64,
+}
+
 fn norm(q: &str) -> String {
     q.trim().to_lowercase()
 }
@@ -69,24 +76,12 @@ impl Learn {
 
     /// 項目の加点. 同じ入力で選んだことがあれば大きく, 使った回数と新しさで少し.
     pub fn boost(&self, query: &str, key: &str, now: u64) -> i32 {
-        let mut b = 0;
-        if let Some(list) = self.by_query.get(&norm(query)) {
-            if let Some(pos) = list.iter().position(|k| k == key) {
-                b += BOOST_EXACT - pos as i32 * 100;
-            }
-        }
-        if let Some(u) = self.usage.get(key) {
-            let freq = ((u.count as f64).ln_1p() * 8.0) as i32; // 1回で5, 10回で19, 100回で36
-            let age_days = now.saturating_sub(u.last) / 86_400;
-            let recent = match age_days {
-                0 => 12,
-                1..=6 => 8,
-                7..=29 => 4,
-                _ => 0,
-            };
-            b += (freq + recent).min(BOOST_MAX_USAGE);
-        }
-        b
+        self.for_query(query, now).boost(key)
+    }
+
+    pub fn for_query(&self, query: &str, now: u64) -> LearnBoost<'_> {
+        let exact = self.by_query.get(&norm(query)).map_or(&[][..], Vec::as_slice);
+        LearnBoost { exact, usage: &self.usage, now }
     }
 
     /// 最後に使った時刻の新しい順に, 項目の鍵を`n`件(同じ時刻なら使った回数の多い順)
@@ -134,6 +129,28 @@ impl Learn {
             }
         }
         l
+    }
+}
+
+impl LearnBoost<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.usage.is_empty()
+    }
+
+    pub fn boost(&self, key: &str) -> i32 {
+        let exact = self.exact.iter().position(|k| k == key).map_or(0, |pos| BOOST_EXACT - pos as i32 * 100);
+        let usage = self.usage.get(key).map_or(0, |u| {
+            let freq = ((u.count as f64).ln_1p() * 8.0) as i32; // 1回で5, 10回で19, 100回で36
+            let age_days = self.now.saturating_sub(u.last) / 86_400;
+            let recent = match age_days {
+                0 => 12,
+                1..=6 => 8,
+                7..=29 => 4,
+                _ => 0,
+            };
+            (freq + recent).min(BOOST_MAX_USAGE)
+        });
+        exact + usage
     }
 }
 

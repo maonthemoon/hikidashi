@@ -188,7 +188,7 @@ pub struct App {
     /// ブックマークのアイコン(URL → PNG). 別のスレッドで読む
     pub favicons: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     favicons_at: Option<Instant>,
-    learn: Learn,
+    learn: Arc<Learn>,
     history: History,
     state: State,
     pub mode: Mode,
@@ -527,7 +527,7 @@ impl App {
             };
             let tables = self.shared.snapshot_slot(slot);
             if !tables.is_empty() {
-                self.searcher.submit(Job { gen: self.gen, text: text.trim().to_string(), dirs_only: false, tables });
+                self.searcher.submit(Job { gen: self.gen, text: query.1.trim().to_string(), dirs_only: false, tables, learn: self.learn.clone() });
                 self.log_search_results(&text, query.0, SearchFiles::Waiting, &quick);
                 self.pending = Some((self.gen, quick));
                 unsafe {
@@ -2390,7 +2390,7 @@ impl App {
         if let Some(k) = learn_key {
             let edit_text = self.edit_text();
             let (_, text) = self.search_query(&input, &edit_text);
-            self.learn.record(text, &k, util::now_secs());
+            Arc::make_mut(&mut self.learn).record(text, &k, util::now_secs());
             storage::save_learn(&self.learn);
         }
         self.history.push(&input);
@@ -4464,7 +4464,7 @@ pub fn run() {
         process_descriptions: HashMap::new(),
         settings: Catalog::new(builtin::settings_items()),
         system: Catalog::new(builtin::system_items()),
-        learn: storage::load_learn(),
+        learn: Arc::new(storage::load_learn()),
         history: storage::load_history(),
         state,
         mode: Mode::All,

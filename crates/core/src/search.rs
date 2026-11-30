@@ -57,24 +57,26 @@ pub fn match_name(p: &Prepared, name: &str, lower: &str, ascii: bool) -> Option<
 }
 
 /// 上位k件だけを残す入れ物. 点数の高い順に取り出せる.
-pub struct TopK<T> {
+pub struct TopK<T, S = i32> {
     k: usize,
-    items: Vec<(i32, T)>,
-    min: i32,
+    items: Vec<(S, T)>,
+    min: Option<S>,
 }
 
 impl<T> TopK<T> {
-    pub fn new(k: usize) -> Self {
-        TopK { k, items: Vec::with_capacity(k + 1), min: i32::MIN }
-    }
-
     /// これより低い点数は入らない(ふるいの前に比べて, 無駄な計算を省く)
     pub fn threshold(&self) -> i32 {
-        if self.items.len() < self.k { i32::MIN } else { self.min }
+        self.min.unwrap_or(i32::MIN)
+    }
+}
+
+impl<T, S: Copy + Ord> TopK<T, S> {
+    pub fn new(k: usize) -> Self {
+        TopK { k, items: Vec::with_capacity(k + 1), min: None }
     }
 
-    pub fn push(&mut self, score: i32, item: T) {
-        if self.items.len() >= self.k && score <= self.min {
+    pub fn push(&mut self, score: S, item: T) {
+        if self.k == 0 || self.min.is_some_and(|min| score <= min) {
             return;
         }
         self.items.push((score, item));
@@ -84,17 +86,17 @@ impl<T> TopK<T> {
             self.items.swap_remove(i);
         }
         if self.items.len() >= self.k {
-            self.min = self.items.iter().map(|(s, _)| *s).min().unwrap_or(i32::MIN);
+            self.min = self.items.iter().map(|(s, _)| *s).min();
         }
     }
 
-    pub fn merge(&mut self, other: TopK<T>) {
+    pub fn merge(&mut self, other: Self) {
         for (s, t) in other.items {
             self.push(s, t);
         }
     }
 
-    pub fn into_sorted(mut self) -> Vec<(i32, T)> {
+    pub fn into_sorted(mut self) -> Vec<(S, T)> {
         self.items.sort_by(|a, b| b.0.cmp(&a.0));
         self.items
     }

@@ -98,9 +98,9 @@ struct World {
     system: Catalog,
     commands: Catalog,
     empty: Catalog,
-    user: Option<FileTable>,
-    boxdrive: Option<FileTable>,
-    wsl: Option<FileTable>,
+    user: Vec<FileTable>,
+    boxdrive: Vec<FileTable>,
+    wsl: Vec<FileTable>,
     learn: Learn,
     now: u64,
 }
@@ -111,7 +111,10 @@ impl World {
         let config = Config::parse(&data.config).map_err(|e| format!("{}: {}", path.display(), e.0))?;
         let mut apps: Vec<_> = data.apps.into_iter().map(|item| item.into_item(Kind::App)).collect();
         router::apply_aliases(&mut apps, &config.alias);
-        let load = |list: Option<PathBuf>| list.map(|list| load_file_table(&relative_to(path, &list))).transpose();
+        let load = |list: Option<PathBuf>, split_user: bool| match list {
+            Some(list) => load_file_tables(&relative_to(path, &list), split_user),
+            None => Ok(vec![]),
+        };
         Ok(Self {
             prefixes: config.prefixes(),
             commands: Catalog::new(router::command_items(&config)),
@@ -121,9 +124,9 @@ impl World {
             settings: Catalog::new(builtin::settings_items()),
             system: Catalog::new(builtin::system_items()),
             empty: Catalog::new(vec![]),
-            user: load(data.files.user)?,
-            boxdrive: load(data.files.boxdrive)?,
-            wsl: load(data.files.wsl)?,
+            user: load(data.files.user, true)?,
+            boxdrive: load(data.files.boxdrive, false)?,
+            wsl: load(data.files.wsl, false)?,
             learn: Learn::from_text(&data.learn),
             now: data.now,
         })
@@ -138,24 +141,25 @@ impl World {
         }
         let dict = dict.filter(|_| case.dict);
         let prep = Prepared::new(text.trim(), dict);
-        let tables: Vec<_> = match router::file_scope(mode, &case.input, text) {
-            Some(FileScope::User) => self.user.as_ref(),
-            Some(FileScope::Box) => self.boxdrive.as_ref(),
-            Some(FileScope::Wsl) => self.wsl.as_ref(),
-            None => None,
-        }
-        .into_iter()
-        .collect();
+        let scoped: &[FileTable] = match router::file_scope(mode, &case.input, text) {
+            Some(FileScope::User) => &self.user,
+            Some(FileScope::Box) => &self.boxdrive,
+            Some(FileScope::Wsl) => &self.wsl,
+            None => &[],
+        };
+        let tables: Vec<_> = scoped.iter().collect();
+        let case_learn = case.learn.as_deref().map(Learn::from_text);
+        let learn = case_learn.as_ref().unwrap_or(&self.learn);
         let mut hits = Vec::new();
         if !tables.is_empty() {
             let query = FileQuery::parse(text.trim()).prepare(dict, now.min(u64::from(u32::MAX)) as u32);
             let cancel = AtomicBool::new(false);
+            let boost = learn.for_query(text, now);
             for (i, table) in tables.iter().enumerate() {
-                hits.extend(table.search_query(&query, MAX_ROWS, &cancel, false).into_iter().map(|hit| (i, hit)));
+                hits.extend(table.search_ranked(&query, MAX_ROWS, &cancel, false, &boost).into_iter().map(|hit| (i, hit)));
             }
         }
-        let learn = case.learn.as_deref().map(Learn::from_text);
-        let env = SimEnv([self.user.as_ref(), self.boxdrive.as_ref(), self.wsl.as_ref()]);
+        let env = SimEnv([&self.user, &self.boxdrive, &self.wsl]);
         let ctx = Ctx {
             config: &self.config,
             sources: Sources {
@@ -168,7 +172,7 @@ impl World {
                 folders: &self.empty,
             },
             tables: &tables,
-            learn: learn.as_ref().unwrap_or(&self.learn),
+            learn,
             now,
             env: &env,
         };
@@ -177,19 +181,36 @@ impl World {
 }
 
 /// パスの有無と中身は作り物の索引から調べる.
-struct SimEnv<'a>([Option<&'a FileTable>; 3]);
+struct SimEnv<'a>([&'a [FileTable]; 3]);
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (!a.is_ascii() && !b.is_ascii() && a.to_lowercase() == b.to_lowercase())
+}
 
 fn find_path(table: &FileTable, path: &str) -> Option<u32> {
     let path = path.trim_end_matches('\\');
     let (name, _) = crate::pathlike::split_name(path);
-    let same = |a: &str, b: &str| {
-        a.eq_ignore_ascii_case(b) || (!a.is_ascii() && !b.is_ascii() && a.to_lowercase() == b.to_lowercase())
-    };
     (0..table.len() as u32).find(|&id| {
         // 名前が合った候補だけ, 親をたどってパスを組み立てる.
         let (candidate, _) = crate::pathlike::split_name(table.name(id));
-        same(candidate, name) && same(table.path(id).trim_end_matches('\\'), path)
+        same_name(candidate, name) && same_name(table.path(id).trim_end_matches('\\'), path)
     })
+}
+
+/// 索引の根より上にあるフォルダーを貼ったときに, 根へ向かう子を返す.
+fn root_child<'a>(dir: &str, root: &'a str) -> Option<&'a str> {
+    let (base, rel) = split_root(dir.trim_end_matches('\\'))?;
+    let (root_base, root_rel) = split_root(root.trim_end_matches('\\'))?;
+    if !same_name(base, root_base) {
+        return None;
+    }
+    let mut parts = root_rel.split('\\').filter(|s| !s.is_empty());
+    for part in rel.split('\\').filter(|s| !s.is_empty()) {
+        if !same_name(parts.next()?, part) {
+            return None;
+        }
+    }
+    parts.next()
 }
 
 impl Env for SimEnv<'_> {
@@ -198,19 +219,28 @@ impl Env for SimEnv<'_> {
     }
 
     fn path_kind(&self, path: &str) -> PathKind {
-        self.0.iter().flatten().find_map(|table| {
-            find_path(table, path).map(|id| if table.is_dir(id) { PathKind::Dir } else { PathKind::File })
+        self.0.iter().flat_map(|tables| tables.iter()).find_map(|table| {
+            if let Some(id) = find_path(table, path) {
+                Some(if table.is_dir(id) { PathKind::Dir } else { PathKind::File })
+            } else {
+                root_child(path, table.name(0)).map(|_| PathKind::Dir)
+            }
         }).unwrap_or(PathKind::Missing)
     }
 
     fn list_dir(&self, dir: &str) -> Vec<(String, bool)> {
         let mut children = Vec::new();
         let mut seen = HashSet::new();
-        for table in self.0.iter().flatten() {
-            let Some(parent) = find_path(table, dir).filter(|&id| table.is_dir(id)) else { continue };
-            for id in (parent + 1)..table.len() as u32 {
-                if table.parent(id) == Some(parent) && seen.insert(table.name(id).to_lowercase()) {
-                    children.push((table.name(id).to_string(), table.is_dir(id)));
+        for table in self.0.iter().flat_map(|tables| tables.iter()) {
+            if let Some(parent) = find_path(table, dir).filter(|&id| table.is_dir(id)) {
+                for id in (parent + 1)..table.len() as u32 {
+                    if table.parent(id) == Some(parent) && seen.insert(table.name(id).to_lowercase()) {
+                        children.push((table.name(id).to_string(), table.is_dir(id)));
+                    }
+                }
+            } else if let Some(child) = root_child(dir, table.name(0)) {
+                if seen.insert(child.to_lowercase()) {
+                    children.push((child.to_string(), true));
                 }
             }
         }
@@ -278,10 +308,25 @@ fn split_root(path: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn load_file_table(path: &Path) -> Result<FileTable, String> {
+/// ドライブや共有の直下, またはユーザープロファイルの直下を索引の根にする.
+fn user_root<'a>(path: &'a str, base: &'a str, rest: &'a str, is_dir: bool) -> (&'a str, &'a str) {
+    if base.is_empty() {
+        return (base, rest);
+    }
+    let profile = base.ends_with(':') && rest.split('\\').next().is_some_and(|part| part.eq_ignore_ascii_case("Users"));
+    let depth = if profile { 3 } else { 1 };
+    match rest.match_indices('\\').nth(depth - 1) {
+        Some((end, _)) => (&path[..path.len() - rest.len() + end], &rest[end + 1..]),
+        None if is_dir && !rest.is_empty() && rest.split('\\').count() == depth => (path, ""),
+        None => (base, rest),
+    }
+}
+
+fn load_file_tables(path: &Path, split_user: bool) -> Result<Vec<FileTable>, String> {
     let data = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut entries = Vec::new();
     let mut dir_times = HashMap::new();
+    let mut user_root_times = HashMap::new();
     for (i, line) in data.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
         let error = |message| format!("{}:{}: {message}", path.display(), i + 1);
         let (entry, time) = line.split_once('\t').unwrap_or((line, ""));
@@ -299,19 +344,32 @@ fn load_file_table(path: &Path) -> Result<FileTable, String> {
         if is_dir {
             dir_times.insert(entry, mtime);
         }
+        let (root, rest) = if split_user { user_root(entry, root, rest, is_dir) } else { (root, rest) };
+        if split_user && rest.is_empty() {
+            user_root_times.insert(root.to_lowercase(), mtime);
+        }
         entries.push((entry, root, rest, is_dir, mtime));
     }
 
-    let mut table = FileTable::new('\\');
-    let mut dirs = HashMap::new();
+    let mut table_by_root = HashMap::new();
+    let mut tables = Vec::<(FileTable, HashMap<&str, u32>)>::new();
     for (path, root, rest, is_dir, mtime) in entries {
-        let mut parent = *dirs.entry(root).or_insert_with(|| {
+        let group = if split_user { root.to_lowercase() } else { String::new() };
+        let root_time = if split_user { user_root_times.get(&group) } else { dir_times.get(root) };
+        let index = *table_by_root.entry(group).or_insert_with(|| {
+            tables.push((FileTable::new('\\'), HashMap::new()));
+            tables.len() - 1
+        });
+        let (table, dirs) = &mut tables[index];
+        // ユーザー索引では, 大文字小文字の表記が違っても同じ根を使う.
+        let root_key = if split_user { "" } else { root };
+        let mut parent = *dirs.entry(root_key).or_insert_with(|| {
             let name = match root {
                 "" => ".".into(),
                 drive if drive.ends_with(':') => format!("{drive}\\"),
                 _ => root.to_string(),
             };
-            table.push(None, &name, true, dir_times.get(root).copied().unwrap_or(0))
+            table.push(None, &name, true, root_time.copied().unwrap_or(0))
         });
         if rest.is_empty() {
             continue;
@@ -330,8 +388,10 @@ fn load_file_table(path: &Path) -> Result<FileTable, String> {
             end += 1;
         }
     }
-    table.shrink();
-    Ok(table)
+    Ok(tables.into_iter().map(|(mut table, _)| {
+        table.shrink();
+        table
+    }).collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -523,7 +583,7 @@ mod tests {
     fn pasted_paths_use_all_fixture_indexes() {
         let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/search_sim/sample/world.toml"));
         let world = World::load(path).unwrap();
-        let env = SimEnv([world.user.as_ref(), world.boxdrive.as_ref(), world.wsl.as_ref()]);
+        let env = SimEnv([&world.user, &world.boxdrive, &world.wsl]);
 
         assert_eq!(env.path_kind(r"d:\WORK\pac_tools\"), PathKind::Dir);
         assert_eq!(env.path_kind(r"D:\Box\guide.pdf"), PathKind::File);
@@ -546,9 +606,10 @@ mod tests {
         let path = dir.0.join("files.txt");
         fs::write(&path, "D:\\doc.txt\n\\\\server\\share\\doc.txt\nD:\\\t100000\n\\\\server\\share\\\t200000\nE:\\\n").unwrap();
 
-        let table = load_file_table(&path).unwrap();
+        let tables = load_file_tables(&path, false).unwrap();
+        let table = &tables[0];
         for (root, expected) in [(r"D:\", 100_000), (r"\\server\share", 200_000), (r"E:\", 0)] {
-            let id = find_path(&table, root).unwrap();
+            let id = find_path(table, root).unwrap();
             assert_eq!(table.parent(id), None);
             assert_eq!(table.modified_time(id), expected, "{root}");
         }
@@ -567,7 +628,9 @@ mod tests {
             file.flush().unwrap();
             drop(file);
 
-            let table = load_file_table(&path).unwrap();
+            let tables = load_file_tables(&path, false).unwrap();
+            assert_eq!(tables.len(), 1);
+            let table = &tables[0];
             assert_eq!(table.len(), count + 3);
             assert_eq!(table.path(0), r"D:\");
             assert_eq!(table.path((count + 2) as u32), format!(r"D:\{label}\work\report-{count:05}.pdf"));
@@ -580,6 +643,82 @@ mod tests {
             assert_eq!(result.len(), 1);
             assert_eq!(table.path(result[0].id), format!(r"D:\{label}\work"));
         }
+    }
+
+    #[test]
+    fn user_lists_infer_drive_profile_and_share_roots() {
+        let dir = TempDir::new("user-roots");
+        let path = dir.0.join("user.txt");
+        fs::write(&path, concat!(
+            "C:\\Users\\sample\\Documents\\north\\memo.txt\n",
+            "c:\\users\\SAMPLE\\documents\\plan.txt\n",
+            "D:\\work\\plan.txt\n",
+            "\\\\server\\share\\team\\work\\2026\\plan.txt\n",
+        )).unwrap();
+        let tables = load_file_tables(&path, true).unwrap();
+        let roots: Vec<_> = tables.iter().map(|table| table.name(0)).collect();
+        assert_eq!(roots, [r"C:\Users\sample\Documents", r"D:\work", r"\\server\share\team"]);
+
+        let env = SimEnv([&tables, &[], &[]]);
+        assert_eq!(env.path_kind(r"C:\users\sample\"), PathKind::Dir);
+        assert_eq!(env.list_dir(r"C:\users\sample\"), vec![("Documents".into(), true)]);
+        assert_eq!(env.path_kind(r"\\server\share\team\work\2026\plan.txt"), PathKind::File);
+        assert_eq!(env.list_dir(r"\\server\share\"), vec![("team".into(), true)]);
+    }
+
+    #[test]
+    fn user_root_folder_and_descendants_share_one_table() {
+        let dir = TempDir::new("user-root-depth");
+        let path = dir.0.join("user.txt");
+        for root in [r"D:\work", r"C:\Users\sample\Documents", r"\\server\share\proj"] {
+            fs::write(&path, format!(
+                "{root}\\report.txt\n{root}\\logs\\report.txt\n{}\\\t123\n",
+                root.to_ascii_uppercase(),
+            )).unwrap();
+
+            let tables = load_file_tables(&path, true).unwrap();
+            assert_eq!(tables.len(), 1, "{root}");
+            let table = &tables[0];
+            assert_eq!(table.len(), 4, "{root}");
+            assert_eq!(table.path(0), root);
+            assert_eq!(table.modified_time(0), 123);
+            assert!(find_path(table, &format!(r"{root}\report.txt")).is_some());
+            assert!(find_path(table, &format!(r"{root}\logs\report.txt")).is_some());
+        }
+    }
+
+    #[test]
+    fn search_sim_keeps_candidates_from_each_user_root_before_deduplicating() {
+        let dir = TempDir::new("user-top-k");
+        let path = dir.0.join("user.txt");
+        // 同じパスが50件を占めると, 全体で上位50件を取った場合は別の根の候補が消える.
+        let mut list = "D:\\work\\report_001.txt\n".repeat(MAX_ROWS);
+        list.push_str("D:\\archive\\old_weekly_status_report_memo.txt\n");
+        fs::write(&path, list).unwrap();
+        let world_path = dir.0.join("world.toml");
+        fs::write(&world_path, "now = 0\n[files]\nuser = \"user.txt\"\n").unwrap();
+        let mut world = World::load(&world_path).unwrap();
+        let case = Case {
+            id: "per-root".into(),
+            spec: "K90".into(),
+            input: "f report".into(),
+            dict: false,
+            learn: None,
+            now_offset_days: 0,
+            known_ng: None,
+            expect: vec![],
+        };
+        let (rows, tables) = world.search(&case, None).unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].name, "old_weekly_status_report_memo.txt");
+        assert!(matches!(rows[1].action, Action::File { table: 1, .. }));
+        assert_eq!(rows[1].sub, r"D:\archive");
+
+        world.user = load_file_tables(&path, false).unwrap();
+        let (rows, _) = world.search(&case, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "report_001.txt");
     }
 
     #[test]

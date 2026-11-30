@@ -1,6 +1,7 @@
 //! ファイルの検索を別スレッドで行う. 新しい入力が来たら古い検索をやめる(世代番号. J1).
 
 use hikidashi_core::files::{FileHit, FileQuery, FileTable};
+use hikidashi_core::learn::Learn;
 use hikidashi_core::migemo::Dict;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -16,6 +17,7 @@ pub struct Job {
     pub text: String,
     pub dirs_only: bool,
     pub tables: Vec<Arc<FileTable>>,
+    pub learn: Arc<Learn>,
 }
 
 /// 検索の結果. `tables`は検索に使った索引(番号の意味がずれないように一緒に持つ)
@@ -75,14 +77,15 @@ fn worker(rx: Receiver<Job>, result: Arc<Mutex<Option<Done>>>, cancel_slot: Arc<
         }
         let cancel = cancel_slot.lock().unwrap().clone();
         let t0 = Instant::now();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
-        let query = FileQuery::parse(&job.text).prepare(dict.get(), now);
+        let now = super::util::now_secs();
+        let query = FileQuery::parse(&job.text).prepare(dict.get(), now.min(u64::from(u32::MAX)) as u32);
+        let boost = job.learn.for_query(&job.text, now);
         let mut hits = Vec::new();
         for (i, t) in job.tables.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            for h in t.search_query(&query, PER_TABLE, &cancel, job.dirs_only) {
+            for h in t.search_ranked(&query, PER_TABLE, &cancel, job.dirs_only, &boost) {
                 hits.push((i, h));
             }
         }

@@ -1,13 +1,16 @@
 //! ファイルとフォルダーの索引(D1〜D6). 数十万件を少ないメモリで持ち, 1文字ごとに全件を探す.
 //! 名前は1つの大きな文字列に詰め, 親の番号でパスを組み立てる.
 
+use crate::catalog::Kind;
 use crate::fuzzy::{self, lower_str};
+use crate::learn::LearnBoost;
 use crate::migemo::{self, Dict};
 use crate::search::{Prepared, TopK};
 
 mod query;
 pub use query::{FileQuery, FileSearch};
 use query::{Matched, Matcher};
+use std::cmp::Reverse;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,7 +38,26 @@ pub struct FileTable {
 pub struct FileHit {
     pub id: u32,
     pub score: i32,
+    pub learn: i32,
     pub positions: Vec<u32>,
+}
+
+const PATH_KEY_PREFIX: &str = "path:";
+
+fn lowercase_key(key: &mut String) {
+    if key.is_ascii() {
+        key.make_ascii_lowercase();
+    } else {
+        let lower = key[PATH_KEY_PREFIX.len()..].to_lowercase();
+        key.truncate(PATH_KEY_PREFIX.len());
+        key.push_str(&lower);
+    }
+}
+
+pub(crate) fn path_key(path: &str) -> String {
+    let mut key = format!("{PATH_KEY_PREFIX}{path}");
+    lowercase_key(&mut key);
+    key
 }
 
 impl FileTable {
@@ -81,6 +103,10 @@ impl FileTable {
         self.flags[id as usize] & FLAG_DIR != 0
     }
 
+    pub(crate) fn kind(&self, id: u32) -> Kind {
+        if self.is_dir(id) { Kind::Folder } else { Kind::File }
+    }
+
     #[cfg(test)]
     pub(crate) fn modified_time(&self, id: u32) -> u32 {
         self.mtime[id as usize]
@@ -93,21 +119,24 @@ impl FileTable {
 
     /// パス全体を組み立てる
     pub fn path(&self, id: u32) -> String {
-        let mut parts = vec![self.name(id)];
-        let mut cur = id;
-        while let Some(p) = self.parent(cur) {
-            parts.push(self.name(p));
-            cur = p;
-        }
-        parts.reverse();
         let mut out = String::new();
-        for (i, part) in parts.iter().enumerate() {
+        self.append_path(id, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn append_path<'a>(&'a self, id: u32, parts: &mut Vec<&'a str>, out: &mut String) {
+        parts.clear();
+        let mut cur = Some(id);
+        while let Some(id) = cur {
+            parts.push(self.name(id));
+            cur = self.parent(id);
+        }
+        for (i, part) in parts.iter().rev().enumerate() {
             if i > 0 && !out.ends_with(self.sep) {
                 out.push(self.sep);
             }
             out.push_str(part);
         }
-        out
     }
 
     /// 親のパス(2行目に出す)
@@ -130,8 +159,14 @@ impl FileTable {
         self.mtime.shrink_to_fit();
     }
 
-    fn search_range(&self, matcher: Matcher<'_>, range: std::ops::Range<usize>, k: usize, cancel: &AtomicBool, dirs_only: bool) -> TopK<FileHit> {
+    fn search_range(
+        &self, matcher: Matcher<'_>, range: std::ops::Range<usize>, k: usize, cancel: &AtomicBool,
+        dirs_only: bool, boost: Option<&LearnBoost<'_>>,
+    ) -> TopK<FileHit, (i32, Reverse<usize>)> {
         let mut top = TopK::new(k);
+        let mut key = String::new();
+        let mut parts = Vec::new();
+        let learning = boost.filter(|b| !b.is_empty());
         for i in range {
             if i % 8192 == 0 && cancel.load(Ordering::Relaxed) {
                 break;
@@ -147,7 +182,20 @@ impl FileTable {
                 Matched::Filter => (matcher.filter_score(self.mtime[i]), vec![]),
                 Matched::Name(m) => (fuzzy::rank_score(&m, self.name(id)), m.positions),
             };
-            top.push(score, FileHit { id, score, positions });
+            let learn = learning.map_or(0, |boost| {
+                key.clear();
+                key.push_str(PATH_KEY_PREFIX);
+                self.append_path(id, &mut parts, &mut key);
+                lowercase_key(&mut key);
+                boost.boost(&key)
+            });
+            let rank = if boost.is_some() {
+                let total = score.saturating_add(self.kind(id).search_weight()).saturating_add(learn);
+                (total, Reverse(self.name(id).len()))
+            } else {
+                (score, Reverse(0))
+            };
+            top.push(rank, FileHit { id, score, learn, positions });
         }
         top
     }
@@ -166,21 +214,26 @@ impl FileTable {
 
     /// 上位k件を探す. 件数が多いときはCPUの数に分けて並べて探す. `cancel`が立ったら途中でやめる(J1: 新しい入力で古い検索を捨てる).
     pub fn search(&self, p: &Prepared, k: usize, cancel: &AtomicBool) -> Vec<FileHit> {
-        self.search_matching(Matcher::Name(p), k, cancel, false)
+        self.search_matching(Matcher::Name(p), k, cancel, false, None)
     }
 
     pub fn search_query(&self, search: &FileSearch, k: usize, cancel: &AtomicBool, dirs_only: bool) -> Vec<FileHit> {
-        self.search_matching(search.matcher(), k, cancel, dirs_only)
+        self.search_matching(search.matcher(), k, cancel, dirs_only, None)
     }
 
-    fn search_matching(&self, matcher: Matcher<'_>, k: usize, cancel: &AtomicBool, dirs_only: bool) -> Vec<FileHit> {
+    /// 一致した行に学習と種類の点を足し, 一覧と同じ順で上位k件を取る.
+    pub fn search_ranked(&self, search: &FileSearch, k: usize, cancel: &AtomicBool, dirs_only: bool, boost: &LearnBoost<'_>) -> Vec<FileHit> {
+        self.search_matching(search.matcher(), k, cancel, dirs_only, Some(boost))
+    }
+
+    fn search_matching(&self, matcher: Matcher<'_>, k: usize, cancel: &AtomicBool, dirs_only: bool, boost: Option<&LearnBoost<'_>>) -> Vec<FileHit> {
         if matcher.is_empty() {
             return vec![];
         }
         let n = self.len();
         let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(1).min(8);
         if n < 20_000 || threads == 1 {
-            return self.search_range(matcher, 0..n, k, cancel, dirs_only).into_sorted().into_iter().map(|(_, h)| h).collect();
+            return self.search_range(matcher, 0..n, k, cancel, dirs_only, boost).into_sorted().into_iter().map(|(_, h)| h).collect();
         }
         let chunk = n.div_ceil(threads);
         let mut all = TopK::new(k);
@@ -188,7 +241,7 @@ impl FileTable {
             let handles: Vec<_> = (0..threads)
                 .map(|t| {
                     let range = t * chunk..((t + 1) * chunk).min(n);
-                    s.spawn(move || self.search_range(matcher, range, k, cancel, dirs_only))
+                    s.spawn(move || self.search_range(matcher, range, k, cancel, dirs_only, boost))
                 })
                 .collect();
             for h in handles {

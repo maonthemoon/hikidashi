@@ -4,7 +4,7 @@
 use crate::calc;
 use crate::catalog::{Catalog, Hit, Item, Kind};
 use crate::config::{self, CommandKind, Config};
-use crate::files::{FileHit, FileQuery, FileTable};
+use crate::files::{path_key, FileHit, FileQuery, FileTable};
 use crate::help;
 use crate::learn::Learn;
 use crate::pathlike::{self, Pasted};
@@ -213,7 +213,7 @@ pub struct ScoreParts {
 
 impl ScoreParts {
     fn total(self) -> i32 {
-        self.matched + self.kind + self.exact + self.learn
+        self.matched.saturating_add(self.kind).saturating_add(self.exact).saturating_add(self.learn)
     }
 }
 
@@ -312,17 +312,6 @@ pub struct Ctx<'a> {
     pub env: &'a dyn Env,
 }
 
-/// 種類ごとの小さな加点. 同じくらい一致したら, アプリ > フォルダー > ファイル > 設定の順にする.
-fn kind_weight(k: Kind) -> i32 {
-    match k {
-        Kind::App => 12,
-        Kind::Command => 6,
-        Kind::Folder => 2,
-        Kind::Bookmark | Kind::File | Kind::Window | Kind::Process => 0,
-        Kind::Setting | Kind::System => -6,
-    }
-}
-
 pub(crate) fn item_icon(it: &Item) -> Icon {
     match it.kind {
         Kind::App | Kind::File | Kind::Folder => Icon::Path(it.target.clone()),
@@ -374,7 +363,7 @@ fn item_row(src: Source, index: usize, it: &Item, hit: &Hit, ctx: &Ctx, query: &
     let key = row.learn_key.as_deref().unwrap_or_default();
     row.parts = ScoreParts {
         matched: hit.score,
-        kind: kind_weight(it.kind),
+        kind: it.kind.search_weight(),
         exact: exact_command_bonus(it, query),
         learn: ctx.learn.boost(query, key, ctx.now),
     };
@@ -842,14 +831,13 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
             if app_paths.contains(&path.to_lowercase()) {
                 continue;
             }
-            let is_dir = table.is_dir(h.id);
-            let kind = if is_dir { Kind::Folder } else { Kind::File };
-            let key = format!("path:{}", path.to_lowercase());
+            let kind = table.kind(h.id);
+            let key = path_key(&path);
             let parts = ScoreParts {
                 matched: h.score,
-                kind: kind_weight(kind),
+                kind: kind.search_weight(),
                 exact: 0,
-                learn: ctx.learn.boost(text_trim, &key, ctx.now),
+                learn: h.learn,
             };
             rows.push(Row {
                 name: table.name(h.id).to_string(),
@@ -860,7 +848,7 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
                 action: Action::File { table: *t, id: h.id },
                 learn_key: Some(key),
                 warn: false,
-                icon: if is_dir { Icon::Kind(Kind::Folder) } else { Icon::Path(path) },
+                icon: if kind == Kind::Folder { Icon::Kind(Kind::Folder) } else { Icon::Path(path) },
                 score: parts.total(),
                 parts,
             });
@@ -1009,7 +997,8 @@ mod tests {
         let prep = Prepared::new(text.trim(), None);
         let query = FileQuery::parse(text.trim()).prepare(None, 0);
         let cancel = AtomicBool::new(false);
-        let hits: Vec<(usize, FileHit)> = w.table.search_query(&query, 50, &cancel, false).into_iter().map(|h| (0, h)).collect();
+        let boost = w.learn.for_query(text, ctx.now);
+        let hits: Vec<(usize, FileHit)> = w.table.search_ranked(&query, MAX_ROWS, &cancel, false, &boost).into_iter().map(|h| (0, h)).collect();
         match selected {
             Some(mode) => (mode, build_for_mode(mode, text, &ctx, &prep, &hits)),
             None => build(input, &ctx, &prep, &hits),
@@ -1549,6 +1538,60 @@ mod tests {
         assert_eq!(exact, 0);
         assert_eq!(learn, w.learn.boost("doc", key, 0));
         assert_eq!(row.score, matched + kind + exact + learn);
+    }
+
+    #[test]
+    fn indexed_exact_learning_promotes_a_file_outside_the_base_top_50() {
+        let mut w = world();
+        let mut table = FileTable::new('\\');
+        let root = table.push(None, r"C:\Users\me\DÉPÔT", true, 0);
+        for i in 0..90_000 {
+            let word = if i % 3 == 0 { "notes" } else { "report" };
+            table.push(Some(root), &format!("{word}_{i:05}.txt"), false, 0);
+        }
+        let name = "old_weekly_status_report_memo.txt";
+        let id = table.push(Some(root), name, false, 0);
+        let query = FileQuery::parse("report").prepare(None, 0);
+        let base = table.search_query(&query, MAX_ROWS, &AtomicBool::new(false), false);
+        assert_eq!(base.len(), MAX_ROWS);
+        assert!(base.iter().all(|hit| hit.id != id));
+
+        let key = r"path:c:\users\me\dépôt\old_weekly_status_report_memo.txt";
+        w.table = table;
+        w.learn.record("report", key, 0);
+        w.learn.record("report", r"path:c:\users\me\dépôt\notes_00000.txt", 0);
+        let (_, rows) = run(&w, "f report");
+        assert_eq!(rows[0].name, name);
+        assert_eq!(rows[0].learn_key.as_deref(), Some(key));
+        assert_eq!(rows[0].parts.learn, w.learn.boost("report", key, 0));
+        assert_eq!(rows[0].score, rows[0].parts.matched + rows[0].parts.learn);
+        assert!(rows.iter().all(|row| row.name != "notes_00000.txt"));
+    }
+
+    #[test]
+    fn indexed_usage_breaks_ties_before_taking_50_hits() {
+        let mut w = world();
+        let mut table = FileTable::new('\\');
+        let root = table.push(None, r"C:\reports", true, 0);
+        for i in 1..=120 {
+            table.push(Some(root), &format!("report_{i:03}.txt"), false, 0);
+        }
+        let key = r"path:c:\reports\report_120.txt";
+        let query = FileQuery::parse("report").prepare(None, 0);
+        let base = table.search_query(&query, 120, &AtomicBool::new(false), false);
+        assert!(base.iter().all(|hit| hit.score == base[0].score));
+        assert!(base[..MAX_ROWS].iter().all(|hit| table.name(hit.id) != "report_120.txt"));
+
+        w.table = table;
+        w.learn.record("report_001", r"path:c:\reports\report_001.txt", 0);
+        for _ in 0..5 {
+            w.learn.record("report_120", key, 0);
+        }
+        let (_, rows) = run(&w, "f report");
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert_eq!(rows[0].name, "report_120.txt");
+        assert_eq!(rows[0].parts.learn, w.learn.boost("report", key, 0));
+        assert!(rows[0].parts.learn > rows[1].parts.learn);
     }
 
     #[test]
