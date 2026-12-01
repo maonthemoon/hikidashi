@@ -16,7 +16,7 @@ use std::fmt;
 /// 窓に一度に見える行の数(A4)
 pub const VISIBLE_ROWS: usize = 8;
 /// 一覧に持つ行の数. 9行目からはスクロールで見る(C2)
-pub const MAX_ROWS: usize = 50;
+pub const MAX_ROWS: usize = 200;
 
 /// 種類の絞り込み
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1211,15 +1211,15 @@ mod tests {
     #[test]
     fn empty_kill_query_shows_all_process_rows() {
         let mut w = world();
-        let procs = (0..MAX_ROWS + 10).map(|i| process(5 + i as u32, &format!("app{i:02}.exe"), "")).collect();
+        let procs = (0..MAX_ROWS + 10).map(|i| process(5 + i as u32, &format!("app{i:03}.exe"), "")).collect();
         let wins = vec![WinInfo { pid: 5 + MAX_ROWS as u32, title: "App with window".into() }];
         w.procs = Catalog::new(kill::items(procs, wins, 0, |_| None));
         let (mode, rows) = run(&w, "k ");
         assert_eq!(mode, Mode::Kill);
         assert_eq!(rows.len(), MAX_ROWS + 10);
-        assert_eq!(rows[0].name, "app50.exe");
-        assert_eq!(rows[1].name, "app00.exe");
-        assert_eq!(rows.last().unwrap().name, "app59.exe");
+        assert_eq!(rows[0].name, format!("app{MAX_ROWS:03}.exe"));
+        assert_eq!(rows[1].name, "app000.exe");
+        assert_eq!(rows.last().unwrap().name, format!("app{:03}.exe", MAX_ROWS + 9));
         assert_eq!(rows[0].icon, Icon::Kind(Kind::Process));
     }
 
@@ -1789,11 +1789,12 @@ mod tests {
     }
 
     #[test]
-    fn indexed_prefix_learning_promotes_only_matching_files_before_taking_50_hits() {
+    fn indexed_prefix_learning_promotes_only_matching_files_before_taking_top_hits() {
         let mut w = world();
         let root = w.table.push(None, r"C:\work", true, 0);
-        for i in 0..60 {
-            w.table.push(Some(root), &format!("b0_p{i:02}"), false, 0);
+        // b0_pacと同じ長さで, 一致の点数が同じ名前を上限より多く置く(b0_p0a, b0_p0b, ...)
+        for i in 0..MAX_ROWS + 10 {
+            w.table.push(Some(root), &format!("b0_p{}{}", i / 26, (b'a' + (i % 26) as u8) as char), false, 0);
         }
         let pac = w.table.push(Some(root), "b0_pac", false, 0);
         w.table.push(Some(root), "b0_note", false, 0);
@@ -1817,9 +1818,9 @@ mod tests {
             }
         }
 
-        w.learn.record("b0_", r"path:c:\work\b0_p00", 0);
+        w.learn.record("b0_", r"path:c:\work\b0_p0a", 0);
         let (_, rows) = run_query(&w, "b0_", Some(Mode::File));
-        assert_eq!(rows[0].name, "b0_p00");
+        assert_eq!(rows[0].name, "b0_p0a");
     }
 
     #[test]
@@ -1838,28 +1839,30 @@ mod tests {
     }
 
     #[test]
-    fn indexed_usage_breaks_ties_before_taking_50_hits() {
+    fn indexed_usage_breaks_ties_before_taking_top_hits() {
         let mut w = world();
         let mut table = FileTable::new('\\');
         let root = table.push(None, r"C:\reports", true, 0);
-        for i in 1..=120 {
+        let last = MAX_ROWS + 70;
+        for i in 1..=last {
             table.push(Some(root), &format!("report_{i:03}.txt"), false, 0);
         }
-        let key = r"path:c:\reports\report_120.txt";
+        let name = format!("report_{last:03}.txt");
+        let key = format!(r"path:c:\reports\{name}");
         let query = FileQuery::parse("report").prepare(None, 0);
-        let base = table.search_query(&query, 120, &AtomicBool::new(false), false);
+        let base = table.search_query(&query, last, &AtomicBool::new(false), false);
         assert!(base.iter().all(|hit| hit.score == base[0].score));
-        assert!(base[..MAX_ROWS].iter().all(|hit| table.name(hit.id) != "report_120.txt"));
+        assert!(base[..MAX_ROWS].iter().all(|hit| table.name(hit.id) != name));
 
         w.table = table;
         w.learn.record("report_001", r"path:c:\reports\report_001.txt", 0);
         for _ in 0..5 {
-            w.learn.record("report_120", key, 0);
+            w.learn.record("report_x", &key, 0);
         }
         let (_, rows) = run(&w, "f report");
         assert_eq!(rows.len(), MAX_ROWS);
-        assert_eq!(rows[0].name, "report_120.txt");
-        assert_eq!(rows[0].parts.learn, w.learn.boost("report", key, 0));
+        assert_eq!(rows[0].name, name);
+        assert_eq!(rows[0].parts.learn, w.learn.boost("report", &key, 0));
         assert!(rows[0].parts.learn > rows[1].parts.learn);
     }
 
