@@ -514,11 +514,13 @@ impl App {
         if self.mode == Mode::Kill && text.trim().is_empty() {
             self.unpicked_view = true;
         }
-        let quick = self.build_rows(query, &[], &[], None);
         // WSLは`w `のときと, WSLのパスを貼ったのにWSLのホームがまだ分からないときに読んでもらう(K24)
         if self.mode == Mode::Wsl || (matches!(pathlike::detect(&input), Some(pathlike::Pasted::WslPath(_))) && self.wsl_root().is_none()) {
             self.shared.request_wsl();
         }
+        // ファイルの検索を先に頼み, 別のスレッドで探す間にファイル以外の結果を作る(K101).
+        // 届いた結果(WM_APP_FILES)はこの関数を抜けてから受け取るので, 下で`pending`を置くのが先になる
+        let mut files = false;
         if let Some(scope) = router::file_scope(self.mode, &input, &text) {
             let slot = match scope {
                 FileScope::User => indexer::SLOT_USER,
@@ -528,13 +530,17 @@ impl App {
             let tables = self.shared.snapshot_slot(slot);
             if !tables.is_empty() {
                 self.searcher.submit(Job { gen: self.gen, text: query.1.trim().to_string(), dirs_only: false, tables, learn: self.learn.clone() });
-                self.log_search_results(&text, query.0, SearchFiles::Waiting, &quick);
-                self.pending = Some((self.gen, quick));
-                unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_QUICK, QUICK_MS, None);
-                }
-                return;
+                files = true;
             }
+        }
+        let quick = self.build_rows(query, &[], &[], None);
+        if files {
+            self.log_search_results(&text, query.0, SearchFiles::Waiting, &quick);
+            self.pending = Some((self.gen, quick));
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_QUICK, QUICK_MS, None);
+            }
+            return;
         }
         self.searcher.cancel();
         self.pending = None;
