@@ -7,71 +7,136 @@ use std::collections::HashMap;
 /// 1つの入力から広げる語の上限(多すぎると遅く, 一致もでたらめになる)
 const MAX_WORDS: usize = 400;
 
-/// SKK辞書. 読みの順に並べた行の位置だけを持ち, 本文は1つの文字列に置く(メモリを節約する).
+/// SKK辞書. 本文は1つの文字列に置き, 読みと英語の見出しを別々に引けるようにする.
 pub struct Dict {
     text: String,
-    /// (読みの開始, 読みの終わり, 候補の終わり). 読みの順に並ぶ.
-    lines: Vec<(u32, u32, u32)>,
+    lines: Vec<Line>,
+    english: Vec<Line>,
+    /// (カタカナの候補, 英語の見出し). カタカナの候補順に並ぶ.
+    katakana: Vec<(Span, Span)>,
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    fn get(self, text: &str) -> &str {
+        &text[self.start as usize..self.end as usize]
+    }
+}
+
+struct Line {
+    reading: Span,
+    candidates_end: u32,
+}
+
+impl Line {
+    fn words<'a>(&self, text: &'a str) -> impl Iterator<Item = &'a str> + use<'a> {
+        text[self.reading.end as usize..self.candidates_end as usize].split('/').filter(|w| !w.is_empty())
+    }
+}
+
+pub(crate) fn is_katakana(word: &str) -> bool {
+    let letter = |c| matches!(c, 'ァ'..='ヺ');
+    word.chars().all(|c| letter(c) || matches!(c, '・' | 'ー' | 'ヽ' | 'ヾ')) && word.chars().any(letter)
 }
 
 impl Dict {
     /// SKK辞書の本文(UTF-8)を読む. `;;`の行は注釈. 送りありの読み(`かえr`)は末尾の英字を取る.
     pub fn parse(src: &str) -> Dict {
-        let mut entries: Vec<(&str, &str)> = Vec::new();
+        let mut text = String::with_capacity(src.len() / 2);
+        let mut lines = Vec::new();
+        let mut english = Vec::new();
+        let mut katakana = Vec::new();
         for line in src.lines() {
             if line.starts_with(";;") || line.is_empty() {
                 continue;
             }
             let Some((reading, cands)) = line.split_once(" /") else { continue };
-            let reading = reading.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-            if reading.is_empty() || !reading.chars().all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー') {
-                continue;
-            }
-            entries.push((reading, cands));
-        }
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut text = String::with_capacity(src.len() / 2);
-        let mut lines = Vec::with_capacity(entries.len());
-        for (reading, cands) in entries {
-            let start = text.len() as u32;
+            // '#'はSKKで数字を表す記号. 空白で区切った1語として引ける英語の見出しを使う.
+            let is_english = reading.is_ascii() && reading.bytes().any(|c| c.is_ascii_alphabetic())
+                && !reading.bytes().any(|c| c == b'#' || c.is_ascii_whitespace());
+            let reading = if is_english {
+                reading
+            } else {
+                let reading = reading.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                if reading.is_empty() || !reading.chars().all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー') {
+                    continue;
+                }
+                reading
+            };
+            let start = text.len();
             text.push_str(reading);
-            let rend = text.len() as u32;
+            if is_english {
+                text[start..].make_ascii_lowercase();
+            }
+            let reading = Span { start: start as u32, end: text.len() as u32 };
             for c in cands.split('/') {
                 let word = c.split(';').next().unwrap_or("");
                 // (concat ...)などの式や, 英字だけの候補は名前探しに使わない
                 if word.is_empty() || word.starts_with('(') || word.is_ascii() {
                     continue;
                 }
+                if is_english && word.chars().all(|c| c.is_ascii() || ('！'..='～').contains(&c) || c == '　') {
+                    continue;
+                }
                 text.push('/');
+                let start = text.len() as u32;
                 text.push_str(word);
+                if is_english && is_katakana(word) {
+                    katakana.push((Span { start, end: text.len() as u32 }, reading));
+                }
             }
-            lines.push((start, rend, text.len() as u32));
+            let entries = if is_english { &mut english } else { &mut lines };
+            entries.push(Line { reading, candidates_end: text.len() as u32 });
         }
+        for entries in [&mut lines, &mut english] {
+            entries.sort_unstable_by_key(|line| (line.reading.get(&text), line.reading.start));
+            entries.shrink_to_fit();
+        }
+        katakana.sort_unstable_by_key(|(word, _)| (word.get(&text), word.start));
+        katakana.shrink_to_fit();
         text.shrink_to_fit();
-        Dict { text, lines }
+        Dict { text, lines, english, katakana }
     }
 
     pub fn len(&self) -> usize {
-        self.lines.len()
+        self.lines.len() + self.english.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.len() == 0
     }
 
     fn reading(&self, i: usize) -> &str {
-        let (s, e, _) = self.lines[i];
-        &self.text[s as usize..e as usize]
+        self.lines[i].reading.get(&self.text)
     }
 
     fn words(&self, i: usize) -> impl Iterator<Item = &str> {
-        let (_, e, c) = self.lines[i];
-        self.text[e as usize..c as usize].split('/').filter(|w| !w.is_empty())
+        self.lines[i].words(&self.text)
+    }
+
+    /// 小文字にした英語の見出しから, 一致する行の候補を引く.
+    pub(crate) fn japanese<'a>(&'a self, english: &'a str) -> impl Iterator<Item = &'a str> {
+        let start = self.english.partition_point(|line| line.reading.get(&self.text) < english);
+        self.english[start..].iter()
+            .take_while(move |line| line.reading.get(&self.text) == english)
+            .flat_map(|line| line.words(&self.text))
+    }
+
+    pub(crate) fn english<'a>(&'a self, katakana: &'a str) -> impl Iterator<Item = &'a str> {
+        let start = self.katakana.partition_point(|(word, _)| word.get(&self.text) < katakana);
+        self.katakana[start..].iter()
+            .take_while(move |(word, _)| word.get(&self.text) == katakana)
+            .map(|(_, english)| english.get(&self.text))
     }
 
     /// 読みが`prefix`で始まる行の範囲
     fn prefix_range(&self, prefix: &str) -> std::ops::Range<usize> {
-        let start = self.lines.partition_point(|&(s, e, _)| &self.text[s as usize..e as usize] < prefix);
+        let start = self.lines.partition_point(|line| line.reading.get(&self.text) < prefix);
         let mut end = start;
         while end < self.lines.len() && self.reading(end).starts_with(prefix) {
             end += 1;

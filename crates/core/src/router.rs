@@ -1044,6 +1044,62 @@ mod tests {
     }
 
     #[test]
+    fn english_dictionary_matches_and_ranks_file_names() {
+        let dict = crate::migemo::Dict::parse("floorplan /フロアプラン/\ntest /テスト/試験/\nmeeting /ミーティング/会議/\nてすと /テスト/");
+        let mut w = world();
+        let root = w.table.push(None, r"C:\work", true, 0);
+        for name in [
+            "試験結果.xlsx", "結合テスト.xlsx", "unit_test.py", "テスト仕様書.xlsx", "test_plan.xlsx",
+            "フロアプラン.pdf", "floorplan_v2.pdf", "会議メモ.docx", "meeting.txt", "test.xlsx",
+        ] {
+            w.table.push(Some(root), name, false, 0);
+        }
+
+        let search = |w: &World, query, dict| run_query_with_dict(w, query, Some(Mode::File), dict).1;
+        let rows = search(&w, "test", Some(&dict));
+        assert_eq!(names(&rows), [
+            "test.xlsx", "test_plan.xlsx", "unit_test.py", "テスト仕様書.xlsx", "結合テスト.xlsx", "試験結果.xlsx",
+        ]);
+        assert_eq!(rows[4].positions, [2, 3, 4]);
+        for (query, name) in [
+            ("floorplan", "フロアプラン.pdf"),
+            ("meeting", "会議メモ.docx"),
+            ("テスト", "test_plan.xlsx"),
+            ("フロアプラン", "floorplan_v2.pdf"),
+        ] {
+            assert!(names(&search(&w, query, Some(&dict))).contains(&name), "{query}");
+            assert!(!names(&search(&w, query, None)).contains(&name), "{query}");
+        }
+        for (query, name) in [
+            ("floo", "フロアプラン.pdf"),
+            ("会議", "meeting.txt"),
+            ("tesuto", "test.xlsx"),
+        ] {
+            assert!(!names(&search(&w, query, Some(&dict))).contains(&name), "{query}");
+        }
+        w.learn.record("test", r"path:c:\work\試験結果.xlsx", 0);
+        assert_eq!(search(&w, "test", Some(&dict))[0].name, "試験結果.xlsx");
+    }
+
+    #[test]
+    fn english_dictionary_matches_catalog_names() {
+        let dict = crate::migemo::Dict::parse("floorplan /フロアプラン/\ntest /テスト/試験/\nmeeting /ミーティング/会議/");
+        let mut w = world();
+        w.apps = Catalog::new(vec![Item::new(Kind::App, "フロアプラン作成", "", r"C:\Floorplan.lnk")]);
+        w.bms = Catalog::new(vec![Item::new(Kind::Bookmark, "Test dashboard", "", "https://example.com/test")]);
+        w.cfg = Config::parse("[[command]]\nname = '会議メモ'\nrun = 'notepad'\n").unwrap();
+        w.cmds = Catalog::new(command_items(&w.cfg));
+        for (query, name, tag) in [
+            ("floorplan", "フロアプラン作成", "app"),
+            ("テスト", "Test dashboard", "bookmark"),
+            ("meeting", "会議メモ", "run"),
+        ] {
+            let (_, rows) = run_query_with_dict(&w, query, None, Some(&dict));
+            assert!(rows.iter().any(|row| row.name == name && row.tag == tag), "{query}");
+        }
+    }
+
+    #[test]
     fn mitsu_ranks_the_file_above_the_folder() {
         let dict = crate::migemo::Dict::parse("みつもり /見積/");
         let mut w = world();

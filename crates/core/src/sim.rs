@@ -722,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_dictionary_changes_kaigi_results() {
+    fn bundled_dictionary_expands_romaji_and_english_words() {
         let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/search_sim/sample/world.toml"));
         let world = World::load(path).unwrap();
         let dict = load_dict(Path::new(DICTIONARY)).unwrap();
@@ -741,5 +741,22 @@ mod tests {
         case.dict = false;
         let (rows, _) = world.search(&case, Some(&dict)).unwrap();
         assert!(rows.iter().all(|row| row.name != "定例会議.xlsx"));
+
+        let match_name = |query, name: &str| {
+            let prepared = Prepared::new(query, Some(&dict));
+            crate::search::match_name(&prepared, name, &crate::fuzzy::lower_str(name), name.is_ascii())
+        };
+        for (query, name) in [
+            ("floorplan", "フロアプラン.pdf"),
+            ("test", "テスト仕様書.xlsx"),
+            ("test", "試験結果.xlsx"),
+            ("meeting", "会議メモ.docx"),
+            ("report", "レポート.docx"),
+            ("report", "リポート.docx"),
+            ("テスト", "test_plan.xlsx"),
+            ("フロアプラン", "floorplan_v2.pdf"),
+        ] {
+            assert!(match_name(query, name).is_some(), "{query} {name}");
+        }
     }
 }

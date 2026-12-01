@@ -23,6 +23,8 @@ pub(crate) enum MatchTier {
     Filter,
     Scattered,
     Expanded,
+    // 辞書で広げた一致の中で, 英語に対応するカタカナの候補を先に出す.
+    ExpandedKatakana,
     Direct,
 }
 
