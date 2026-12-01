@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS,
+    CreateFileW, FindCloseChangeNotification, GetDriveTypeW, FindFirstChangeNotificationW, FindNextChangeNotification, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -363,6 +363,26 @@ fn rescan_gap(took: Duration) -> Duration {
     (took * 3).clamp(Duration::from_secs(1), Duration::from_secs(60))
 }
 
+/// ネットワークドライブは, 変更があっても前の作り直しから10分空ける(K100).
+/// ほかの人が共有フォルダーを変えるたびに全部を読み直し, ファイルサーバーに負担をかけていたため
+const NETWORK_GAP: Duration = Duration::from_secs(10 * 60);
+
+/// ネットワークの場所か(`\\server\share`か, 割り当てたドライブ)
+fn is_network(root: &Path) -> bool {
+    let s = root.to_string_lossy();
+    if s.starts_with(r"\\") {
+        return true;
+    }
+    match s.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => {
+            let drive = super::util::WStr::new(&format!("{}:\\", *d as char));
+            // DRIVE_REMOTE(4). 定数はWin32_System_WindowsProgrammingの機能にあり, そのためだけに足さない
+            unsafe { GetDriveTypeW(drive.pcwstr()) == 4 }
+        }
+        _ => false,
+    }
+}
+
 /// 検索するフォルダー1つ分の索引(K90)
 struct RootState {
     /// 根と除く設定. 設定が変わっても同じなら, 一覧をそのまま使う
@@ -470,6 +490,7 @@ fn root_loop(shared: &Shared, hwnd: Hwnd, gen: &UserGen, i: usize, root: &Path, 
         })
         .collect();
     let mut scanned_at = Instant::now();
+    let network = is_network(root);
     loop {
         if !st.ready.load(Ordering::Relaxed) {
             let t0 = Instant::now();
@@ -479,14 +500,21 @@ fn root_loop(shared: &Shared, hwnd: Hwnd, gen: &UserGen, i: usize, root: &Path, 
                 return;
             }
             t.shrink();
-            storage::log(&format!("user index: {}: {} entries, {:?}, {:.1} MB", root.display(), t.len(), t0.elapsed(), t.memory() as f64 / 1e6));
+            storage::log(&format!(
+                "user index: {}: {} entries, {:?}, {:.1} MB{}",
+                root.display(),
+                t.len(),
+                t0.elapsed(),
+                t.memory() as f64 / 1e6,
+                if network { " (network: rescans at most every 10 min)" } else { "" }
+            ));
             *st.table.lock().unwrap() = Some(Arc::new(t));
             *st.took.lock().unwrap() = t0.elapsed();
             st.ready.store(true, Ordering::Relaxed);
             publish_user(shared, gen, hwnd);
             scanned_at = Instant::now();
         }
-        let gap = rescan_gap(*st.took.lock().unwrap());
+        let gap = if network { rescan_gap(*st.took.lock().unwrap()).max(NETWORK_GAP) } else { rescan_gap(*st.took.lock().unwrap()) };
         let mut watcher = DirWatcher::new(root);
         let mut dirty = false;
         let mut last_change = Instant::now();
