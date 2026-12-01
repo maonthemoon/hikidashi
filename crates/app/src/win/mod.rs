@@ -18,6 +18,7 @@ mod net;
 mod outlook;
 mod paint;
 mod parts;
+mod path_tip;
 mod scripts;
 mod searcher;
 mod selection;
@@ -67,9 +68,9 @@ use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveCli
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::RichEdit::{EN_REQUESTRESIZE, EN_SELCHANGE, REQRESIZE};
-use windows::Win32::UI::Controls::{EM_GETRECT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, NMHDR, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{EM_GETRECT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, HOVER_DEFAULT, NMHDR, WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_RIGHT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_CANCEL, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_RIGHT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -198,6 +199,8 @@ pub struct App {
     pub top: usize,
     /// マウスの最後の位置(画面の座標). 動いたときだけ選びを動かす
     last_mouse: (i32, i32),
+    path_tip_tracking: bool,
+    path_tip: Option<path_tip::Tip>,
     /// 左ボタンを押した行(離したときに同じ行なら開く)
     press_row: Option<usize>,
     chip_pressed: bool,
@@ -476,6 +479,7 @@ impl App {
 
     /// 入力が変わったら一覧を作り直す. ファイルの検索は別スレッドに頼み, 速いものを先に出す(J1)
     fn refresh(&mut self) {
+        self.hide_path_tip();
         let _d = diag::doing(format!("search ({:?}, {} chars)", self.mode, self.edit_text().chars().count()));
         self.gen += 1;
         self.user_moved = false;
@@ -739,6 +743,7 @@ impl App {
 
     /// 窓の高さと入力欄の位置を決めて描き直す
     pub fn layout(&mut self) {
+        self.hide_path_tip();
         if self.composing() {
             self.layout_compose();
             return;
@@ -765,6 +770,32 @@ impl App {
             self.position_edit();
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        self.restart_path_tip_tracking();
+    }
+
+    fn restart_path_tip_tracking(&mut self) {
+        if !self.visible() || self.menu.is_some() || self.mode_ring.is_some() {
+            return;
+        }
+        let mut screen = POINT::default();
+        if unsafe { GetCursorPos(&mut screen).is_err() || WindowFromPoint(screen) != self.hwnd } {
+            return;
+        }
+        let mut client = screen;
+        if !unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut client).as_bool() } {
+            return;
+        }
+        let Some(i) = self.row_at(client.x, client.y) else { return };
+        if !paint::has_path_subtitle(self, i) {
+            return;
+        }
+        let mut event = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_HOVER | TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: HOVER_DEFAULT,
+        };
+        self.path_tip_tracking = unsafe { TrackMouseEvent(&mut event).is_ok() };
     }
 
     fn position_edit(&self) {
@@ -894,6 +925,7 @@ impl App {
     }
 
     fn hide(&mut self) {
+        self.hide_path_tip();
         self.close_mode_ring("hide");
         self.chip_pressed = false;
         self.chip_hover = false;
@@ -1118,7 +1150,8 @@ impl App {
             .map(|(name, sub)| Row {
                 name,
                 sub,
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: "copy",
                 positions: vec![],
                 action: Action::Copy(all.clone()),
@@ -1134,6 +1167,7 @@ impl App {
     // ---- 入力 ----
 
     fn on_text_changed(&mut self) {
+        self.hide_path_tip();
         self.ring_query = false;
         let text = self.edit_text();
         // 履歴から入れた文字はEN_CHANGEを通らないので, ここに来るのは自分で打ったとき
@@ -1218,6 +1252,7 @@ impl App {
 
     /// 選んでいる行が見えるようにスクロールする
     fn ensure_visible(&mut self) {
+        let old_top = self.top;
         let vis = router::VISIBLE_ROWS;
         if self.sel < self.top {
             self.top = self.sel;
@@ -1225,6 +1260,9 @@ impl App {
             self.top = self.sel + 1 - vis;
         }
         self.top = self.top.min(self.rows.len().saturating_sub(vis));
+        if self.top != old_top {
+            self.hide_path_tip();
+        }
     }
 
     /// 選びをその行に移す(PageUp/PageDown, マウス)
@@ -1260,6 +1298,7 @@ impl App {
         if top == self.top {
             return;
         }
+        self.hide_path_tip();
         self.top = top;
         let last = top + router::VISIBLE_ROWS - 1;
         if self.sel < top || self.sel > last {
@@ -1298,6 +1337,9 @@ impl App {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.set_chip_hover(self.chip_at(x, y));
+        if self.path_tip.as_ref().is_some_and(|tip| !tip.contains(x, y)) {
+            self.hide_path_tip();
+        }
         let mut pt = POINT { x, y };
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
@@ -1307,9 +1349,56 @@ impl App {
             return;
         }
         self.last_mouse = (pt.x, pt.y);
-        if let Some(i) = self.row_at(x, y) {
+        let row = self.row_at(x, y);
+        if let Some(i) = row {
             self.select(i);
         }
+        let track = self.path_tip.is_none() && self.menu.is_none() && self.mode_ring.is_none()
+            && row.is_some_and(|i| paint::has_path_subtitle(self, i));
+        if track {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_HOVER | TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: HOVER_DEFAULT,
+            };
+            self.path_tip_tracking = unsafe { TrackMouseEvent(&mut event).is_ok() };
+        } else if self.path_tip_tracking {
+            self.hide_path_tip();
+        }
+    }
+
+    fn on_mouse_hover(&mut self) {
+        if !std::mem::take(&mut self.path_tip_tracking) || !self.visible() || self.composing()
+            || self.menu.is_some() || self.mode_ring.is_some()
+        {
+            return;
+        }
+        let mut screen = POINT::default();
+        if unsafe { GetCursorPos(&mut screen).is_err() || WindowFromPoint(screen) != self.hwnd } {
+            return;
+        }
+        let mut client = screen;
+        if !unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut client).as_bool() } {
+            return;
+        }
+        let Some(i) = self.row_at(client.x, client.y) else { return };
+        if let Some((path, rect)) = paint::path_tip_at(self, i, client.x, client.y) {
+            self.path_tip = path_tip::Tip::show(self.hwnd, rect, screen, self.dpi, path);
+        }
+    }
+
+    fn hide_path_tip(&mut self) {
+        if std::mem::take(&mut self.path_tip_tracking) {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_CANCEL | TME_HOVER,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe { let _ = TrackMouseEvent(&mut event); }
+        }
+        self.path_tip = None;
     }
 
     /// 1回のクリックで開く(押した行と離した行が同じとき)
@@ -1387,6 +1476,7 @@ impl App {
     }
 
     fn open_mode_ring(&mut self) {
+        self.hide_path_tip();
         self.animations = client_area_animation();
         let Some(mut ring) = mode_ring::Ring::open(self) else {
             storage::log("mode ring: could not open");
@@ -1681,6 +1771,7 @@ impl App {
 
     /// 書く窓にする. `caret`がNoneなら最後にカーソルを置く
     fn enter_compose(&mut self, text: String, caret: Option<usize>) {
+        self.hide_path_tip();
         self.remove_mode_ring();
         self.set_chip_hover(false);
         let dpi = self.dpi;
@@ -3799,7 +3890,12 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 app.on_mouse_move(loword(lparam.0 as usize) as i16 as i32, hiword(lparam.0 as usize) as i16 as i32);
                 Some(LRESULT(0))
             }
+            WM_MOUSEHOVER => {
+                app.on_mouse_hover();
+                Some(LRESULT(0))
+            }
             WM_MOUSELEAVE => {
+                app.hide_path_tip();
                 app.set_chip_hover(false);
                 Some(LRESULT(0))
             }
@@ -3950,6 +4046,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                app.hide_path_tip();
                 app.remove_mode_ring();
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))
@@ -4055,6 +4152,9 @@ fn edit_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: us
             return r;
         }
         WM_IME_ENDCOMPOSITION => EDIT_IME.set(false),
+        WM_MOUSEMOVE => {
+            with_app(|app| app.hide_path_tip());
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
             with_app(|app| app.close_mode_ring("click"));
         }
@@ -4087,7 +4187,10 @@ fn edit_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: us
                 return LRESULT(0);
             }
         }
-        WM_IME_STARTCOMPOSITION => EDIT_IME.set(true),
+        WM_IME_STARTCOMPOSITION => {
+            with_app(|app| app.hide_path_tip());
+            EDIT_IME.set(true);
+        }
         WM_CHAR | WM_SYSCHAR => {
             let c = wparam.0 as u32;
             if EAT_EDIT_CHAR.get() == Some(c) {
@@ -4480,6 +4583,8 @@ pub fn run() {
         sel: 0,
         top: 0,
         last_mouse: (i32::MIN, i32::MIN),
+        path_tip_tracking: false,
+        path_tip: None,
         press_row: None,
         chip_pressed: false,
         chip_hover: false,

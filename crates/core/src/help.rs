@@ -33,7 +33,8 @@ impl Entry {
             row: Row {
                 name: name.to_string(),
                 sub: sub.to_string(),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag,
                 positions: vec![],
                 action,

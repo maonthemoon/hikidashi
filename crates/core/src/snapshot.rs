@@ -119,7 +119,8 @@ pub fn rows(s: &Snapshots, query: &str, now: u64, tz: i64) -> Vec<Row> {
         return vec![Row {
             name: "No saved results".into(),
             sub: "Press Ctrl+S on a result to save it".into(),
-            sub_bold: None,
+            sub_bold: vec![],
+            sub_full_path: None,
             tag: "",
             positions: vec![],
             action: Action::Copy(String::new()),
@@ -139,7 +140,8 @@ pub fn rows(s: &Snapshots, query: &str, now: u64, tz: i64) -> Vec<Row> {
             Row {
                 name: clip_name(&e.input),
                 sub: format!("{} · {} · {n} {unit}", e.kind, when(now, e.at, tz)),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: "open",
                 positions: vec![],
                 action: Action::SnapOpen(e.input.clone()),
@@ -177,7 +179,8 @@ pub fn view_rows(e: &Snapshot) -> Vec<Row> {
         .map(|r| Row {
             name: r.name.clone(),
             sub: r.sub.clone(),
-            sub_bold: None,
+            sub_bold: vec![],
+            sub_full_path: None,
             tag: "copy",
             positions: vec![],
             action: Action::Copy(r.copy.clone()),

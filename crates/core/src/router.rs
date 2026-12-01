@@ -229,8 +229,10 @@ impl fmt::Display for ScoreParts {
 pub struct Row {
     pub name: String,
     pub sub: String,
-    /// 2行目の太字の範囲. 文字単位で, 終端を含まない.
-    pub sub_bold: Option<(u32, u32)>,
+    /// 2行目の太字の範囲. 文字単位で, 開始位置の順. 終端を含まない.
+    pub sub_bold: Vec<(u32, u32)>,
+    /// 同名のパスの違いを表示するときに, 省略前の2行目を持つ.
+    pub sub_full_path: Option<String>,
     /// 右端の文字(K9)
     pub tag: &'static str,
     /// 太字にする文字の位置(J7)
@@ -343,7 +345,8 @@ pub(crate) fn catalog_row(src: Source, index: usize, it: &Item) -> Row {
     Row {
         name: it.name.clone(),
         sub: it.sub.clone(),
-        sub_bold: None,
+        sub_bold: vec![],
+        sub_full_path: None,
         tag: if it.kind == Kind::Process {
             crate::kill::ExplorerAction::from_target(&it.target).map_or(it.kind.tag(), crate::kill::ExplorerAction::tag)
         } else {
@@ -372,7 +375,9 @@ fn item_row(src: Source, it: &Item, hit: &Hit, learn: i32, query: &str) -> Row {
     if it.kind == Kind::Process {
         if crate::kill::ExplorerAction::from_target(&it.target).is_none() {
             if let Some((exe, titles)) = it.keys.split_first() {
-                (row.sub, row.sub_bold) = crate::kill::sub_line(exe, it.data as usize, titles, hit.via.as_deref());
+                let (sub, bold) = crate::kill::sub_line(exe, it.data as usize, titles, hit.via.as_deref());
+                row.sub = sub;
+                row.sub_bold.extend(bold);
             }
         }
     } else if let Some(v) = hit.via.as_ref().filter(|v| !v.eq_ignore_ascii_case(&it.name)) {
@@ -398,7 +403,8 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
             None => Row {
                 name: raw.clone(),
                 sub: "WSL is not available".into(),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: "file",
                 positions: vec![],
                 action: Action::Path(raw),
@@ -412,7 +418,8 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
         Pasted::Url(url) => Row {
             name: url.clone(),
             sub: "Open in browser".into(),
-            sub_bold: None,
+            sub_bold: vec![],
+            sub_full_path: None,
             tag: "url",
             positions: vec![],
             action: Action::OpenUrl(url),
@@ -429,7 +436,8 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
                 Row {
                     name: if name.is_empty() { local.clone() } else { name.to_string() },
                     sub: parent.to_string(),
-                    sub_bold: None,
+                    sub_bold: vec![],
+                    sub_full_path: None,
                     tag: if is_dir { "folder" } else { "file" },
                     positions: vec![],
                     action: Action::BoxUrl { url, id, folder: is_dir, local: Some(local.clone()) },
@@ -443,7 +451,8 @@ fn path_row(p: Pasted, ctx: &Ctx) -> Row {
             None => Row {
                 name: format!("Box {} {}", if folder { "folder" } else { "file" }, id),
                 sub: "Not found in Box Drive · Open in browser".into(),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: "url",
                 positions: vec![],
                 action: Action::BoxUrl { url, id, folder, local: None },
@@ -468,7 +477,8 @@ fn path_like_row(full: String, kind: PathKind) -> Row {
     Row {
         name,
         sub,
-        sub_bold: None,
+        sub_bold: vec![],
+        sub_full_path: None,
         tag,
         positions: vec![],
         action: Action::Path(full.clone()),
@@ -542,7 +552,7 @@ fn command_with_arg(text: &str, cfg: &Config) -> Option<Row> {
         let cmd = if c.takes_query() { config::fill_query(&r, rest) } else { format!("{r} {rest}") };
         (Action::Run(cmd), "run", Icon::Kind(Kind::Command))
     };
-    Some(Row { name: rest.to_string(), sub: title, sub_bold: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0, parts: Default::default() })
+    Some(Row { name: rest.to_string(), sub: title, sub_bold: vec![], sub_full_path: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0, parts: Default::default() })
 }
 
 /// `{q}`のある自作コマンドの行は, 名前の後ろの文字がないと開かない(K92).
@@ -583,7 +593,8 @@ fn calc_rows(c: &calc::Calc) -> Vec<Row> {
         .map(|r| Row {
             name: r.value.clone(),
             sub: r.note.clone(),
-            sub_bold: None,
+            sub_bold: vec![],
+            sub_full_path: None,
             tag: "copy",
             positions: vec![],
             action: Action::Copy(r.copy.clone()),
@@ -609,7 +620,8 @@ pub fn chatgpt_row(text: &str, cfg: &Config) -> Row {
     Row {
         name: text.trim().to_string(),
         sub,
-        sub_bold: None,
+        sub_bold: vec![],
+        sub_full_path: None,
         tag: "ChatGPT",
         positions: vec![],
         action: Action::ChatGpt(text.trim().to_string()),
@@ -626,7 +638,8 @@ pub fn google_row(text: &str) -> Row {
     Row {
         name: text.trim().to_string(),
         sub: "Search Google".into(),
-        sub_bold: None,
+        sub_bold: vec![],
+        sub_full_path: None,
         tag: "Google",
         positions: vec![],
         action: Action::Google(text.trim().to_string()),
@@ -678,7 +691,8 @@ fn child_rows(raw: &str, ctx: &Ctx) -> Vec<Row> {
             Row {
                 name,
                 sub: parent.clone(),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: if is_dir { "folder" } else { "file" },
                 positions,
                 action: Action::Path(full.clone()),
@@ -743,11 +757,91 @@ pub fn build_for_mode(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_h
                 if rest.is_empty() {
                     rows.extend(build_normal(mode, text, ctx, prep, file_hits));
                 }
-                return rows;
+                return shorten_duplicate_paths(rows);
             }
         }
     }
-    build_normal(mode, text, ctx, prep, file_hits)
+    shorten_duplicate_paths(build_normal(mode, text, ctx, prep, file_hits))
+}
+
+/// UNCのホスト名は先頭の2つの区切りと合わせて1部分にする.
+fn path_parts(path: &str) -> impl Iterator<Item = &str> {
+    let start = if path.starts_with(r"\\") { 2 } else { 0 };
+    let end = path[start..].find('\\').map_or(path.len(), |i| start + i);
+    std::iter::once(&path[..end]).chain(path.get(end + 1..).into_iter().flat_map(|tail| tail.split('\\')))
+}
+
+fn shorten_duplicate_paths(mut rows: Vec<Row>) -> Vec<Row> {
+    let mut groups = BTreeMap::<String, Vec<usize>>::new();
+    for (i, row) in rows.iter().enumerate() {
+        let is_parent = match &row.action {
+            Action::File { .. } => true,
+            Action::Path(path) | Action::BoxUrl { local: Some(path), .. } => row.sub == pathlike::split_name(path).1,
+            _ => false,
+        };
+        if is_parent && !row.sub.is_empty() {
+            groups.entry(row.name.to_lowercase()).or_default().push(i);
+        }
+    }
+    for group in groups.values().filter(|g| g.len() > 1) {
+        let first: Vec<_> = path_parts(rows[group[0]].sub.trim_end_matches('\\')).map(str::to_lowercase).collect();
+        let mut differs = vec![false; first.len()];
+        for &i in &group[1..] {
+            let mut len = 0;
+            for (j, part) in path_parts(rows[i].sub.trim_end_matches('\\')).enumerate() {
+                if j == differs.len() {
+                    differs.push(true);
+                } else if !differs[j] {
+                    differs[j] = first.get(j).is_none_or(|base| *base != part.to_lowercase());
+                }
+                len = j + 1;
+            }
+            differs[len..].fill(true);
+        }
+        if !differs.contains(&true) {
+            continue;
+        }
+        for &i in group {
+            let row = &mut rows[i];
+            let (sub, bold) = compact_path(&row.sub, &differs);
+            if sub == row.sub && bold.is_empty() {
+                continue;
+            }
+            row.sub_full_path = Some(std::mem::replace(&mut row.sub, sub));
+            row.sub_bold = bold;
+        }
+    }
+    rows
+}
+
+fn compact_path(full: &str, differs: &[bool]) -> (String, Vec<(u32, u32)>) {
+    let path = full.trim_end_matches('\\');
+    let mut parts = path_parts(path).peekable();
+    let mut sub = String::new();
+    let mut bold = Vec::new();
+    let mut offset = 0;
+    let mut omitted = false;
+    for (j, &different) in differs.iter().enumerate() {
+        let Some(part) = parts.next() else { break };
+        let keep = j == 0 || different || parts.peek().is_none();
+        if !keep && omitted {
+            continue;
+        }
+        if j != 0 {
+            sub.push('\\');
+            offset += 1;
+        }
+        let shown = if keep { part } else { "…" };
+        sub.push_str(shown);
+        let end = offset + shown.chars().count() as u32;
+        if different && offset < end {
+            bold.push((offset, end));
+        }
+        offset = end;
+        omitted = !keep;
+    }
+    sub.push_str(&full[path.len()..]);
+    (sub, bold)
 }
 
 fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> Vec<Row> {
@@ -850,7 +944,8 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
             let row = Row {
                 name: table.name(h.id).to_string(),
                 sub: table.parent_path(h.id),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: kind.tag(),
                 positions: h.positions.clone(),
                 action: Action::File { table: *t, id: h.id },
@@ -1022,6 +1117,82 @@ mod tests {
 
     fn names(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn file_search_shortens_duplicate_unc_parents_and_bolds_each_difference() {
+        let mut w = world();
+        let paths = [
+            (r"\\nas01\design\共通\案件\ALPHA\2025年度\03_評価\測定結果\週次報告", r"\\nas01\…\ALPHA\2025年度\…\週次報告"),
+            (r"\\nas01\design\共通\案件\BRAVO\2025年度\03_評価\測定結果\週次報告", r"\\nas01\…\BRAVO\2025年度\…\週次報告"),
+            (r"\\nas01\design\共通\案件\ALPHA\2024年度\03_評価\測定結果\週次報告", r"\\nas01\…\ALPHA\2024年度\…\週次報告"),
+            (r"\\nas01\design\共通\案件\BRAVO\2025年度\03_評価\測定結果\月次報告", r"\\nas01\…\BRAVO\2025年度\…\月次報告"),
+        ];
+        for (parent, _) in paths {
+            let parent = w.table.push(None, parent, true, 0);
+            w.table.push(Some(parent), "k102dup.txt", false, 0);
+        }
+
+        let (_, rows) = run(&w, "k102dup");
+        assert_eq!(rows.len(), paths.len());
+        for (full, shown) in paths {
+            let row = rows.iter().find(|r| r.sub_full_path.as_deref() == Some(full)).unwrap();
+            assert_eq!(row.sub, shown);
+            assert_eq!(row.sub_bold, [(10, 15), (16, 22), (25, 29)]);
+        }
+    }
+
+    #[test]
+    fn duplicate_paths_ignore_case_and_handle_different_depths() {
+        let short = path_like_row(r"C:\Shared\First\Same.txt".into(), PathKind::File);
+        let mut deep = path_like_row(r"c:\shared\SECOND\Nested\same.TXT".into(), PathKind::File);
+        deep.action = Action::BoxUrl {
+            url: "https://example.com/file/1".into(),
+            id: "1".into(),
+            folder: false,
+            local: Some(r"c:\shared\SECOND\Nested\same.TXT".into()),
+        };
+        let rows = shorten_duplicate_paths(vec![short, deep]);
+        assert_eq!(rows[0].sub, r"C:\…\First");
+        assert_eq!(rows[0].sub_bold, [(5, 10)]);
+        assert_eq!(rows[0].sub_full_path.as_deref(), Some(r"C:\Shared\First"));
+        assert_eq!(rows[1].sub, r"c:\…\SECOND\Nested");
+        assert_eq!(rows[1].sub_bold, [(5, 11), (12, 18)]);
+        assert_eq!(rows[1].sub_full_path.as_deref(), Some(r"c:\shared\SECOND\Nested"));
+    }
+
+    #[test]
+    fn unique_paths_same_parents_and_non_path_rows_stay_unchanged() {
+        let path = |p: &str| path_like_row(p.into(), PathKind::File);
+        let rows = vec![
+            path(r"C:\Top\Shared\same.txt"),
+            path(r"c:\TOP\shared\SAME.TXT"),
+            path(r"C:\Top\Shared\solo.txt"),
+            catalog_row(Source::Apps, 0, &Item::new(Kind::App, "solo.txt", r"C:\Other\Folder", r"C:\Other\Folder\solo.exe")),
+            catalog_row(Source::Bookmarks, 0, &Item::new(Kind::Bookmark, "same.txt", r"Other\Bookmarks", "https://example.com")),
+        ];
+        assert_eq!(shorten_duplicate_paths(rows.clone()), rows);
+    }
+
+    #[test]
+    fn different_roots_and_adjacent_folders_still_get_bold_ranges() {
+        let a = path_like_row(r"C:\Alpha\same.txt".into(), PathKind::File);
+        let b = path_like_row(r"\\nas01\Bravo\same.txt".into(), PathKind::File);
+        let rows = shorten_duplicate_paths(vec![a, b]);
+        assert_eq!(rows[0].sub, r"C:\Alpha");
+        assert_eq!(rows[0].sub_bold, [(0, 2), (3, 8)]);
+        assert_eq!(rows[1].sub, r"\\nas01\Bravo");
+        assert_eq!(rows[1].sub_bold, [(0, 7), (8, 13)]);
+    }
+
+    #[test]
+    fn a_shallower_parent_with_no_omitted_or_different_parts_stays_unchanged() {
+        let shallow = path_like_row(r"C:\Shared\same.txt".into(), PathKind::File);
+        let deep = path_like_row(r"C:\Shared\Extra\same.txt".into(), PathKind::File);
+        let rows = shorten_duplicate_paths(vec![shallow.clone(), deep]);
+        assert_eq!(rows[0], shallow);
+        assert_eq!(rows[1].sub, r"C:\…\Extra");
+        assert_eq!(rows[1].sub_bold, [(5, 10)]);
     }
 
     #[test]
@@ -1229,7 +1400,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "Microsoft Excel");
         assert_eq!(rows[0].sub, "EXCEL.EXE ×2 · 明細.xlsx - Excel, 見積.xlsx - Excel +1");
-        assert_eq!(rows[0].sub_bold, Some((15, 30)));
+        assert_eq!(rows[0].sub_bold, [(15, 30)]);
         assert_eq!(rows[0].icon, Icon::Path(r"C:\EXCEL.EXE".into()));
     }
 
@@ -1239,7 +1410,7 @@ mod tests {
         let (_, rows) = run(&w, "k excel.exe");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sub, "EXCEL.EXE ×2 · 見積.xlsx - Excel, 請求.xlsx - Excel +1");
-        assert_eq!(rows[0].sub_bold, None);
+        assert!(rows[0].sub_bold.is_empty());
     }
 
     #[test]
@@ -1264,7 +1435,7 @@ mod tests {
                 assert_eq!(row.tag, tag);
                 assert!(row.warn);
                 assert_eq!(row.sub, subtitle);
-                assert_eq!(row.sub_bold, None);
+                assert!(row.sub_bold.is_empty());
                 assert_eq!(row.icon, Icon::Path(path.into()));
                 assert_eq!(row.action, Action::Item { source: Source::Processes, index: 0 });
             }

@@ -12,7 +12,7 @@ use hikidashi_core::router::{Action, Icon, Mode, Row, Sym};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow};
 
 fn s(v: i32, dpi: u32) -> i32 {
     (v as i64 * dpi as i64 / 96) as i32
@@ -152,7 +152,7 @@ fn draw_text(hdc: HDC, f: HFONT, t: &str, color: u32, rc: &mut RECT, flags: DRAW
 }
 
 /// 一致した文字を太字にして名前を描く(J7). 入りきらなければ末尾を「…」にする
-fn draw_name(hdc: HDC, app: &App, name: &str, positions: &[u32], x: i32, y: i32, max_w: i32, color: u32, all_bold: bool) {
+fn draw_name(hdc: HDC, app: &App, name: &str, positions: &[u32], x: i32, y: i32, max_w: i32, color: u32, all_bold: bool, accent_match: bool) {
     let chars: Vec<char> = name.chars().collect();
     let bold_at = |i: usize| all_bold || positions.contains(&(i as u32));
     // 同じ太さの文字をまとめる
@@ -164,13 +164,18 @@ fn draw_name(hdc: HDC, app: &App, name: &str, positions: &[u32], x: i32, y: i32,
             _ => runs.push((c.to_string(), b)),
         }
     }
-    let runs: Vec<_> = runs.iter().map(|(t, bold)| (t.as_str(), if *bold { app.fonts.name_bold } else { app.fonts.name })).collect();
-    draw_runs(hdc, &runs, app.fonts.name, x, y, max_w, color);
+    let runs: Vec<_> = runs.iter().map(|(t, bold)| {
+        let font = if *bold { app.fonts.name_bold } else { app.fonts.name };
+        let ink = if *bold && accent_match { pal().accent_text } else { color };
+        (t.as_str(), font, ink)
+    }).collect();
+    draw_runs(hdc, &runs, app.fonts.name, x, y, max_w, color, false);
 }
 
 /// 異なる太さの文字を続けて描く. 全部が入らないときは「…」の幅を取ってから切る.
-fn draw_runs(hdc: HDC, runs: &[(&str, HFONT)], normal: HFONT, x: i32, y: i32, max_w: i32, color: u32) {
-    let total: i32 = runs.iter().map(|&(t, font)| text_width(hdc, font, t)).sum();
+fn draw_runs(hdc: HDC, runs: &[(&str, HFONT, u32)], normal: HFONT, x: i32, y: i32, max_w: i32, color: u32, clip_left: bool) {
+    let widths: Vec<_> = runs.iter().map(|&(t, font, _)| text_width(hdc, font, t)).collect();
+    let total: i32 = widths.iter().sum();
     let ell = "…";
     let ell_w = text_width(hdc, normal, ell);
     let clipped = total > max_w;
@@ -179,34 +184,53 @@ fn draw_runs(hdc: HDC, runs: &[(&str, HFONT)], normal: HFONT, x: i32, y: i32, ma
         return;
     }
     let mut cx = x;
+    let mut skip = 0;
+    if clipped && clip_left {
+        draw_run(hdc, ell, normal, cx, y, color);
+        cx += ell_w;
+        skip = total - limit;
+    }
+    for (&(t, font, ink), width) in runs.iter().zip(widths) {
+        let mut part = t;
+        let mut w = width;
+        if skip > 0 {
+            if width <= skip {
+                skip -= width;
+                continue;
+            }
+            let available = width - skip;
+            let starts: Vec<_> = t.char_indices().map(|(i, _)| i).collect();
+            let first = starts.partition_point(|&i| text_width(hdc, font, &t[i..]) > available);
+            part = &t[starts.get(first).copied().unwrap_or(t.len())..];
+            w = text_width(hdc, font, part);
+            skip = 0;
+        }
+        while w > limit {
+            let Some((i, _)) = part.char_indices().next_back() else { break };
+            part = &part[..i];
+            w = text_width(hdc, font, part);
+        }
+        if !part.is_empty() {
+            draw_run(hdc, part, font, cx, y, ink);
+        }
+        cx += w;
+        limit -= w;
+        if !clip_left && part.len() < t.len() {
+            break;
+        }
+    }
+    if clipped && !clip_left {
+        draw_run(hdc, ell, normal, cx, y, color);
+    }
+}
+
+fn draw_run(hdc: HDC, text: &str, font: HFONT, x: i32, y: i32, color: u32) {
+    let w: Vec<u16> = text.encode_utf16().collect();
     unsafe {
         SetTextColor(hdc, rgb(color));
-        for &(t, font) in runs {
-            let mut part = t;
-            let mut width = text_width(hdc, font, part);
-            while width > limit {
-                let Some((i, _)) = part.char_indices().next_back() else { break };
-                part = &part[..i];
-                width = text_width(hdc, font, part);
-            }
-            if !part.is_empty() {
-                let old = SelectObject(hdc, font.into());
-                let wv: Vec<u16> = part.encode_utf16().collect();
-                let _ = TextOutW(hdc, cx, y, &wv);
-                SelectObject(hdc, old);
-            }
-            cx += width;
-            limit -= width;
-            if part.len() < t.len() {
-                break;
-            }
-        }
-        if clipped {
-            let old = SelectObject(hdc, normal.into());
-            let wv: Vec<u16> = ell.encode_utf16().collect();
-            let _ = TextOutW(hdc, cx, y, &wv);
-            SelectObject(hdc, old);
-        }
+        let old = SelectObject(hdc, font.into());
+        let _ = TextOutW(hdc, x, y, &w);
+        SelectObject(hdc, old);
     }
 }
 
@@ -439,7 +463,7 @@ pub fn paint(app: &mut App) {
                 let isz = s(ICON, d);
                 draw_glyph(mem, app, it.glyph, pad + s(12, d), y + (s(ROW_H, d) - isz) / 2, isz, pal().text_secondary, true);
                 let fh = text_height(mem, app.fonts.name);
-                draw_name(mem, app, &it.label, &[], pad + s(12 + ICON + 12, d), y + (s(ROW_H, d) - fh) / 2, w - s(120, d), pal().text, false);
+                draw_name(mem, app, &it.label, &[], pad + s(12 + ICON + 12, d), y + (s(ROW_H, d) - fh) / 2, w - s(120, d), pal().text, false, false);
                 y += s(ROW_H, d);
             }
             y += pad;
@@ -640,46 +664,158 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
         draw_glyph(hdc, app, g, ix, iy, isz, pal().text_secondary, false);
     }
     // 右端の種類(K9). killはクレイ色
-    let confirm = match &row.action {
-        Action::Item { .. } => app.confirm.is_some() && selected && row.tag == "system",
-        _ => false,
-    };
+    let confirm = row_confirm(app, row, selected);
     // `?`の一覧のキーワードの行は, 種類の代わりにキーワードのタグ(K74)
     let tx = if let Some((kw, space)) = help::keyword_chip(row) {
         draw_keyword_chip(hdc, app, kw, space, w - pad - s(12, d), y, rh, selected)
     } else {
         let tag = row.tag;
-        let tw = text_width(hdc, app.fonts.tag, tag);
-        let tx = w - pad - s(12, d) - tw;
+        let tx = row_tag_left(hdc, app, row, pad, w);
         let mut trc = RECT { left: tx, top: y, right: w - pad - s(12, d), bottom: y + rh };
         draw_text(hdc, app.fonts.tag, tag, if row.warn || confirm { pal().accent_text } else { pal().text_tertiary }, &mut trc, DT_VCENTER | DT_RIGHT);
         tx
     };
 
-    let nx = ix + isz + s(12, d);
+    let nx = row_text_left(pad, d);
     let max_w = tx - s(12, d) - nx;
     let name_h = text_height(hdc, app.fonts.name);
-    let sub_h = text_height(hdc, app.fonts.sub);
-    let (name, sub, color, bold) = if confirm {
-        let a = app.confirm.as_deref().and_then(SysAction::from_id);
-        (a.map(|a| a.confirm_text().to_string()).unwrap_or_default(), "Esc to cancel".to_string(), pal().accent_text, true)
+    let (name, sub, color) = if confirm {
+        let action = app.confirm.as_deref().and_then(SysAction::from_id);
+        (action.map_or("", |a| a.confirm_text()), "Esc to cancel", pal().accent_text)
     } else {
-        (row.name.clone(), row.sub.clone(), if bad { pal().danger } else { pal().text }, false)
+        (row.name.as_str(), row.sub.as_str(), if bad { pal().danger } else { pal().text })
     };
+    let positions = if confirm { &[][..] } else { &row.positions };
+    let accent_match = is_dark() && !selected && !confirm;
     if sub.is_empty() {
-        draw_name(hdc, app, &name, &row.positions, nx, y + (rh - name_h) / 2, max_w, color, bold);
+        draw_name(hdc, app, name, positions, nx, y + (rh - name_h) / 2, max_w, color, confirm, accent_match);
     } else {
-        let top = y + (rh - name_h - sub_h - s(1, d)) / 2;
-        draw_name(hdc, app, &name, if confirm { &[] } else { &row.positions }, nx, top, max_w, color, bold);
-        let mut src = RECT { left: nx, top: top + name_h + s(1, d), right: nx + max_w, bottom: top + name_h + s(1, d) + sub_h };
-        if let Some((start, end)) = row.sub_bold.filter(|_| !confirm) {
-            let byte_at = |i| sub.char_indices().nth(i as usize).map_or(sub.len(), |(byte, _)| byte);
-            let (start, end) = (byte_at(start), byte_at(end));
-            let runs = [(&sub[..start], app.fonts.sub), (&sub[start..end], app.fonts.sub_bold), (&sub[end..], app.fonts.sub)];
-            draw_runs(hdc, &runs, app.fonts.sub, src.left, src.top, max_w, pal().text_tertiary);
+        let (top, mut src) = row_text_rect(hdc, app, y, nx, nx + max_w, name_h);
+        draw_name(hdc, app, name, positions, nx, top, max_w, color, confirm, accent_match);
+        if !confirm && (row.sub_full_path.is_some() || !row.sub_bold.is_empty()) {
+            let runs = sub_runs(app, row);
+            draw_runs(hdc, &runs, app.fonts.sub, src.left, src.top, max_w, pal().text_tertiary, row.sub_full_path.is_some());
         } else {
-            let path_like = row.tag != Kind::Process.tag() && sub.contains('\\');
-            draw_text(hdc, app.fonts.sub, &sub, pal().text_tertiary, &mut src, if path_like { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
+            let flags = if !confirm && uses_path_ellipsis(row) { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
+            draw_text(hdc, app.fonts.sub, sub, pal().text_tertiary, &mut src, flags);
         }
+    }
+}
+
+fn row_confirm(app: &App, row: &Row, selected: bool) -> bool {
+    matches!(row.action, Action::Item { .. }) && app.confirm.is_some() && selected && row.tag == "system"
+}
+
+fn row_tag_left(hdc: HDC, app: &App, row: &Row, pad: i32, w: i32) -> i32 {
+    w - pad - s(12, app.dpi) - text_width(hdc, app.fonts.tag, row.tag)
+}
+
+fn row_text_left(pad: i32, dpi: u32) -> i32 {
+    pad + 2 * s(12, dpi) + s(ICON, dpi)
+}
+
+fn row_text_rect(hdc: HDC, app: &App, y: i32, left: i32, right: i32, name_h: i32) -> (i32, RECT) {
+    let gap = s(1, app.dpi);
+    let sub_h = text_height(hdc, app.fonts.sub);
+    let name_top = y + (s(ROW_H, app.dpi) - name_h - sub_h - gap) / 2;
+    let top = name_top + name_h + gap;
+    (name_top, RECT { left, top, right, bottom: top + sub_h })
+}
+
+fn uses_path_ellipsis(row: &Row) -> bool {
+    row.sub_bold.is_empty() && row.tag != Kind::Process.tag() && row.sub.contains('\\')
+}
+
+fn is_path_row(row: &Row) -> bool {
+    matches!(row.action, Action::File { .. } | Action::Path(_) | Action::BoxUrl { local: Some(_), .. })
+}
+
+fn is_plain_path_subtitle(sub: &str) -> bool {
+    !sub.contains(" · ")
+        && (sub.starts_with(r"\\")
+            || sub.as_bytes().get(1) == Some(&b':')
+                && sub.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && sub.as_bytes().get(2) == Some(&b'\\'))
+}
+
+fn has_ellipsizable_path_subtitle(row: &Row) -> bool {
+    row.sub_full_path.is_some()
+        || uses_path_ellipsis(row) && is_plain_path_subtitle(&row.sub)
+}
+
+pub(super) fn has_path_subtitle(app: &App, index: usize) -> bool {
+    app.rows.get(index).is_some_and(|row| is_path_row(row) && has_ellipsizable_path_subtitle(row))
+}
+
+fn sub_runs<'a>(app: &App, row: &'a Row) -> Vec<(&'a str, HFONT, u32)> {
+    let sub = &row.sub;
+    let bytes: Vec<_> = sub.char_indices().map(|(i, _)| i).chain(std::iter::once(sub.len())).collect();
+    let color = pal().text_tertiary;
+    let mut runs = Vec::new();
+    let mut end = 0;
+    for &(from, to) in &row.sub_bold {
+        let start = bytes[from as usize];
+        runs.push((&sub[end..start], app.fonts.sub, color));
+        end = bytes[to as usize];
+        runs.push((&sub[start..end], app.fonts.sub_bold, color));
+    }
+    runs.push((&sub[end..], app.fonts.sub, color));
+    runs
+}
+
+/// 描画と同じ幅で収まるかを調べ, 省略された2行目の上にいるときだけパスを返す.
+pub(super) fn path_tip_at(app: &App, index: usize, x: i32, y: i32) -> Option<(&str, RECT)> {
+    let row = app.rows.get(index)?;
+    if row.sub.is_empty() || row_confirm(app, row, index == app.sel && !app.nothing_selected())
+        || help::keyword_chip(row).is_some()
+        || (app.ext.view && app.ext.bands.get(index).is_some_and(|b| !b.is_empty()))
+        || !is_path_row(row)
+        || !has_ellipsizable_path_subtitle(row)
+    {
+        return None;
+    }
+    let d = app.dpi;
+    let pad = s(LIST_PAD, d);
+    let top = app.top.min(app.rows.len().saturating_sub(app.visible_rows()));
+    let row_y = s(INPUT_H, d) + pad + index.checked_sub(top)? as i32 * s(ROW_H, d);
+    unsafe {
+        let mut rc = RECT::default();
+        GetClientRect(app.hwnd, &mut rc).ok()?;
+        let hdc = GetDC(Some(app.hwnd));
+        if hdc.is_invalid() {
+            return None;
+        }
+        let left = row_text_left(pad, d);
+        let right = row_tag_left(hdc, app, row, pad, rc.right) - s(12, d);
+        let (_, sub) = row_text_rect(hdc, app, row_y, left, right, text_height(hdc, app.fonts.name));
+        let on_sub = x >= sub.left && x < sub.right && y >= sub.top && y < sub.bottom;
+        let show = on_sub && match &row.sub_full_path {
+            Some(path) => path != &row.sub || sub_runs(app, row).iter().map(|&(t, f, _)| text_width(hdc, f, t)).sum::<i32>() > right - left,
+            None => {
+                let mut text: Vec<_> = row.sub.encode_utf16().collect();
+                let old = SelectObject(hdc, app.fonts.sub.into());
+                let mut measured = sub;
+                DrawTextW(hdc, &mut text, &mut measured, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+                SelectObject(hdc, old);
+                measured.right > right
+            }
+        };
+        ReleaseDC(Some(app.hwnd), hdc);
+        show.then(|| (row.sub_full_path.as_deref().unwrap_or(&row.sub), sub))
+    }
+}
+
+#[cfg(test)]
+mod path_subtitle_tests {
+    use super::is_plain_path_subtitle;
+
+    #[test]
+    fn plain_path_subtitle_requires_a_path_at_the_start() {
+        assert!(is_plain_path_subtitle(r"C:\work\file.txt"));
+        assert!(is_plain_path_subtitle(r"\\nas01\share\file.txt"));
+        assert!(!is_plain_path_subtitle("Not found · C:\\work"));
+        assert!(!is_plain_path_subtitle("File · 2026-12-02 · C:\\work"));
+        assert!(!is_plain_path_subtitle("Open in browser · C:\\work"));
+        assert!(!is_plain_path_subtitle("relative\\path"));
     }
 }

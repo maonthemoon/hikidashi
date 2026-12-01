@@ -82,7 +82,8 @@ mod tests {
         Row {
             name: "My \"notes\"".into(),
             sub: r"C:\work".into(),
-            sub_bold: None,
+            sub_bold: vec![],
+            sub_full_path: None,
             tag: "folder",
             positions: vec![],
             action: Action::Path(r"C:\work\notes".into()),

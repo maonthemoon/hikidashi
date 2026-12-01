@@ -47,7 +47,8 @@ fn rows_from(learn: &Learn, ctx: &Ctx, limit: usize) -> Vec<Row> {
             out.push(Row {
                 name: it.name.clone(),
                 sub: it.sub.clone(),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: it.kind.tag(),
                 positions: vec![],
                 action: Action::Item { source: src, index },
@@ -64,7 +65,8 @@ fn rows_from(learn: &Learn, ctx: &Ctx, limit: usize) -> Vec<Row> {
             out.push(Row {
                 name,
                 sub: parent.to_string(),
-                sub_bold: None,
+                sub_bold: vec![],
+                sub_full_path: None,
                 tag: if is_dir { "folder" } else { "file" },
                 positions: vec![],
                 action: Action::Path(full.clone()),
