@@ -6,15 +6,11 @@
 
 use crate::fuzzy::lower_str;
 use crate::router::{Action, Icon, Row, MAX_ROWS};
+use serde::{Deserialize, Serialize};
 
-/// 何も打っていないときに出す日数(今日から)
-pub const UPCOMING_DAYS: i64 = 7;
-/// 何も打っていないときに出す件数の上限
-pub const UPCOMING_MAX: usize = 30;
-/// 読む範囲: 今日の何日前から
-pub const PAST_DAYS: i64 = 30;
-/// 読む範囲: 今日の何日後まで
-pub const FUTURE_DAYS: i64 = 90;
+/// 何も打っていないときに出す範囲と, Outlookから読む範囲(今日の前後の日数)
+const LIST_DAYS: i64 = 7;
+const READ_DAYS: i64 = 14;
 /// 読む件数の上限
 pub const MAX_EVENTS: usize = 500;
 /// 右端の文字
@@ -22,7 +18,7 @@ const TAG: &str = "Outlook";
 const DAY: i64 = 86_400;
 
 /// 予定の1件
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub subject: String,
     pub location: String,
@@ -32,6 +28,25 @@ pub struct Event {
     pub all_day: bool,
     /// Outlookで開くときの鍵. 繰り返しの予定では, どの回も同じ(シリーズの)ID
     pub entry_id: String,
+}
+
+/// 前回Outlookから読んだ予定(`calendar.json`)
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cache {
+    /// 読み終えた時刻(UTCのUNIX秒)
+    pub read_at: u64,
+    pub events: Vec<Event>,
+}
+
+impl Cache {
+    pub fn from_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        // PowerShellやメモ帳で書いたUTF-8ファイルではBOMが付くことがある
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+    }
+
+    pub fn to_json(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(self)
+    }
 }
 
 /// 今の現地の秒
@@ -70,10 +85,19 @@ pub fn from_ole_date(d: f64) -> i64 {
     ((d - 25_569.0) * DAY as f64).round() as i64
 }
 
-/// 読む範囲(現地の秒): 今日の`PAST_DAYS`日前の0時から, `FUTURE_DAYS`日後の終わり(その次の日の0時)まで
-pub fn read_window(now: u64, tz: i64) -> (i64, i64) {
+fn window(now: u64, tz: i64, days: i64) -> (i64, i64) {
     let today = day_of(local_now(now, tz));
-    ((today - PAST_DAYS) * DAY, (today + FUTURE_DAYS + 1) * DAY)
+    ((today - days) * DAY, (today + days + 1) * DAY)
+}
+
+/// 読む範囲(現地の秒): 今日の14日前の0時から15日後の0時まで
+pub fn read_window(now: u64, tz: i64) -> (i64, i64) {
+    window(now, tz, READ_DAYS)
+}
+
+/// 範囲は終端を含まない. 長さが0の予定は始まりの時刻で判定する.
+pub fn overlaps(e: &Event, from: i64, to: i64) -> bool {
+    e.start < to && (e.end > from || e.start >= from)
 }
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -89,13 +113,18 @@ fn date_label(day: i64) -> String {
     format!("{m}/{d} ({})", weekday(day))
 }
 
-/// 日の書き方: `Today`, `Tomorrow`, それ以外は`11/28 (Fri)`
+/// 日の書き方: `Yesterday`, `Today`, `Tomorrow`, それ以外は過去なら`Mon 11/30`, 未来なら`12/4 (Fri)`
 pub fn day_label(start: i64, now: u64, tz: i64) -> String {
     let (d, today) = (day_of(start), day_of(local_now(now, tz)));
     if d == today {
         "Today".into()
     } else if d == today + 1 {
         "Tomorrow".into()
+    } else if d == today - 1 {
+        "Yesterday".into()
+    } else if d < today {
+        let (_, m, day) = civil(d);
+        format!("{} {m}/{day}", weekday(d))
     } else {
         date_label(d)
     }
@@ -139,7 +168,7 @@ pub fn second_line(e: &Event, now: u64, tz: i64) -> String {
         v.push(loc.to_string());
     }
     if !e.all_day {
-        if let Some(d) = duration_label(e.end - e.start) {
+        if let Some(d) = duration_label(e.end.saturating_sub(e.start)) {
             v.push(d);
         }
     }
@@ -168,26 +197,29 @@ fn sort(v: &mut [&Event]) {
     v.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.subject.cmp(&b.subject)));
 }
 
-/// 絞り込み. 何も打っていなければ, 今日から7日間の予定のうち, まだ終わっていないものを最大30件.
+/// 絞り込み. 何も打っていなければ, 今日の前後7日にかかる予定.
 /// 語を打ったら, 件名と場所に語が全部含まれるもの(大文字小文字と全角半角の英数字は区別しない)を, 読んだ範囲から全部(終わったものも含む).
-/// どちらも始まる順
+/// どちらも始まる順に最大`MAX_ROWS`件.
 pub fn filter<'a>(events: &'a [Event], query: &str, now: u64, tz: i64) -> Vec<&'a Event> {
     let words: Vec<String> = query.split_whitespace().map(lower_str).collect();
-    let mut v: Vec<&Event> = if words.is_empty() {
-        let now_l = local_now(now, tz);
-        let until = (day_of(now_l) + UPCOMING_DAYS) * DAY;
-        events.iter().filter(|e| e.start < until && e.end.max(e.start) > now_l).collect()
+    let (from, to) = if words.is_empty() {
+        window(now, tz, LIST_DAYS)
     } else {
-        events
-            .iter()
-            .filter(|e| {
-                let hay = lower_str(&format!("{}\n{}", e.subject, e.location));
-                words.iter().all(|w| hay.contains(w.as_str()))
-            })
-            .collect()
+        read_window(now, tz)
     };
+    let mut v: Vec<&Event> = events
+        .iter()
+        .filter(|e| overlaps(e, from, to))
+        .filter(|e| {
+            if words.is_empty() {
+                return true;
+            }
+            let hay = lower_str(&format!("{}\n{}", e.subject, e.location));
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .collect();
     sort(&mut v);
-    v.truncate(if words.is_empty() { UPCOMING_MAX } else { MAX_ROWS });
+    v.truncate(MAX_ROWS);
     v
 }
 
@@ -206,11 +238,36 @@ fn note_row(name: &str, sub: &str, warn: bool) -> Row {
 pub fn rows(events: &[Event], query: &str, now: u64, tz: i64) -> Vec<Row> {
     let v = filter(events, query, now, tz);
     if v.is_empty() && query.trim().is_empty() {
-        return vec![note_row("No appointments in the next 7 days", "", false)];
+        return vec![note_row("No appointments in the past 7 days or the next 7 days", "", false)];
     }
+    let now_local = local_now(now, tz);
     v.into_iter()
-        .map(|e| row(first_line(e), second_line(e, now, tz), TAG, Action::Appointment { entry_id: e.entry_id.clone(), copy: copy_line(e) }))
+        .map(|e| {
+            row(first_line(e), second_line(e, now, tz), TAG, Action::Appointment {
+                entry_id: e.entry_id.clone(),
+                start: e.start,
+                ended: e.end < now_local,
+                copy: copy_line(e),
+            })
+        })
         .collect()
+}
+
+/// 検索語のない一覧を開くときの(先頭に見せる行, 選ぶ行)
+pub fn initial_position(rows: &[Row], now: u64, tz: i64, visible_rows: usize) -> (usize, usize) {
+    let today = day_of(local_now(now, tz)) * DAY;
+    let selected = rows.iter().position(|r| matches!(r.action, Action::Appointment { ended: false, .. }))
+        .unwrap_or_else(|| rows.len().saturating_sub(1));
+    let top = rows.iter().position(|r| matches!(r.action, Action::Appointment { start, .. } if start >= today))
+        .unwrap_or(selected);
+    let top = if selected < top {
+        selected
+    } else if selected >= top.saturating_add(visible_rows) {
+        selected + 1 - visible_rows.max(1)
+    } else {
+        top
+    };
+    (top, selected)
 }
 
 /// 初めて読んでいる間の1行
@@ -231,6 +288,9 @@ mod tests {
     /// 2026-11-27(金)の0時(現地の秒)
     const D: i64 = 20_784 * DAY;
     const JST: i64 = 9 * H;
+    /// 2026-12-02(水)の0時(現地の秒)と13:20(UTCのUNIX秒)
+    const WED: i64 = D + 5 * DAY;
+    const WED_NOW: u64 = (WED + 13 * H + 20 * 60 - JST) as u64;
 
     /// 現地の2026-11-27 10:30のときの, UTCのUNIX秒
     fn now() -> u64 {
@@ -253,7 +313,7 @@ mod tests {
         // 2026-11-27 0:00 = OLEの46353
         assert_eq!(from_ole_date(46_353.0), D);
         assert_eq!(from_ole_date(46_353.0 + 10.5 / 24.0), D + 10 * H + 30 * 60);
-        assert_eq!(read_window(now(), JST), (D - 30 * DAY, D + 91 * DAY));
+        assert_eq!(read_window(WED_NOW, JST), (WED - 14 * DAY, WED + 15 * DAY));
     }
 
     #[test]
@@ -261,7 +321,8 @@ mod tests {
         assert_eq!(day_label(D + 23 * H, now(), JST), "Today");
         assert_eq!(day_label(D + DAY, now(), JST), "Tomorrow");
         assert_eq!(day_label(D + 2 * DAY + H, now(), JST), "11/29 (Sun)");
-        assert_eq!(day_label(D - DAY, now(), JST), "11/26 (Thu)");
+        assert_eq!(day_label(WED - DAY, WED_NOW, JST), "Yesterday");
+        assert_eq!(day_label(WED - 2 * DAY, WED_NOW, JST), "Mon 11/30");
         // UTCでは同じ時刻でも, 現地の日で決める(UTCの11/27 20:00は現地の11/28 5:00)
         let utc_evening = (D + 20 * H) as u64;
         assert_eq!(day_label(D + DAY + 6 * H, utc_evening, JST), "Today");
@@ -294,32 +355,37 @@ mod tests {
     }
 
     #[test]
-    fn upcoming_skips_ended_and_far() {
+    fn list_includes_ended_and_overlapping_appointments() {
         let events = vec![
-            ev("later", "", D + DAY + 9 * H, 30),
-            ev("ended", "", D + 9 * H, 60),
-            ev("now", "", D + 10 * H, 60),
-            all_day("today", D),
-            ev("week", "", D + 6 * DAY + 23 * H, 30),
-            ev("next week", "", D + 7 * DAY, 30),
-            ev("last week", "", D - 7 * DAY, 30),
+            ev("last minute", "", WED + 8 * DAY - 60, 30),
+            ev("too late", "", WED + 8 * DAY, 30),
+            ev("too early", "", WED - 7 * DAY - 120, 1),
+            ev("ends at the boundary", "", WED - 7 * DAY - 60, 1),
+            ev("starts earlier", "", WED - 7 * DAY - 60, 2),
+            ev("instant at the boundary", "", WED - 7 * DAY, 0),
+            ev("ended", "", WED + 9 * H, 60),
+            ev("now", "", WED + 13 * H, 60),
         ];
-        let names: Vec<&str> = filter(&events, "", now(), JST).iter().map(|e| e.subject.as_str()).collect();
-        assert_eq!(names, ["today", "now", "later", "week"]);
-        let r = rows(&events, "  ", now(), JST);
-        assert_eq!(r.len(), 4);
-        assert_eq!(r[1].name, "10:00 now");
-        assert_eq!(r[1].tag, "Outlook");
-        assert_eq!(r[1].icon, Icon::Calendar);
-        assert_eq!(r[1].action, Action::Appointment { entry_id: "id-now".into(), copy: "11/27 (Fri) 10:00-11:00 now".into() });
+        let names: Vec<&str> = filter(&events, "", WED_NOW, JST).iter().map(|e| e.subject.as_str()).collect();
+        assert_eq!(names, ["starts earlier", "instant at the boundary", "ended", "now", "last minute"]);
+        let r = rows(&events, "  ", WED_NOW, JST);
+        assert_eq!(r.len(), 5);
+        assert!(matches!(r[2].action, Action::Appointment { ended: true, .. }));
+        assert_eq!(r[3].name, "13:00 now");
+        assert_eq!(r[3].tag, "Outlook");
+        assert_eq!(r[3].icon, Icon::Calendar);
+        assert_eq!(r[3].action, Action::Appointment {
+            entry_id: "id-now".into(), start: WED + 13 * H, ended: false, copy: "12/2 (Wed) 13:00-14:00 now".into(),
+        });
     }
 
     #[test]
-    fn upcoming_caps() {
-        let events: Vec<Event> = (0..40).map(|i| ev(&format!("e{i:02}"), "", D + DAY + i * 600, 10)).collect();
-        let v = filter(&events, "", now(), JST);
-        assert_eq!(v.len(), UPCOMING_MAX);
-        assert_eq!(v[0].subject, "e00");
+    fn list_caps_at_max_rows() {
+        let events: Vec<Event> = (0..MAX_ROWS + 1).map(|i| ev(&format!("e{i:03}"), "", WED + DAY + i as i64 * 600, 10)).collect();
+        assert_eq!(rows(&events[..40], "", WED_NOW, JST).len(), 40);
+        let v = filter(&events, "", WED_NOW, JST);
+        assert_eq!(v.len(), MAX_ROWS);
+        assert_eq!(v[0].subject, "e000");
     }
 
     #[test]
@@ -342,9 +408,82 @@ mod tests {
     }
 
     #[test]
+    fn search_includes_the_full_read_window() {
+        let events = [
+            ev("match before", "", WED - 14 * DAY - 120, 1),
+            ev("match past", "", WED - 14 * DAY, 0),
+            ev("match future", "", WED + 15 * DAY - 60, 30),
+            ev("match after", "", WED + 15 * DAY, 30),
+        ];
+        let names: Vec<&str> = filter(&events, "match", WED_NOW, JST).iter().map(|e| e.subject.as_str()).collect();
+        assert_eq!(names, ["match past", "match future"]);
+    }
+
+    #[test]
+    fn initial_position_prefers_today_and_selects_the_ongoing_event() {
+        let events = [
+            ev("yesterday", "", WED - DAY + 9 * H, 60),
+            ev("ended", "", WED + 9 * H, 60),
+            ev("ongoing", "", WED + 13 * H, 60),
+            ev("next", "", WED + 15 * H, 60),
+        ];
+        let position = |events: &[Event]| initial_position(&rows(events, "", WED_NOW, JST), WED_NOW, JST, crate::router::VISIBLE_ROWS);
+        assert_eq!(position(&events[..]), (1, 2));
+        assert_eq!(position(&events[..2]), (1, 1));
+        assert_eq!(position(&events[..1]), (0, 0));
+        assert_eq!(position(&[]), (0, 0));
+
+        let tomorrow = ev("tomorrow", "", WED + DAY + 9 * H, 60);
+        assert_eq!(position(&[events[0].clone(), tomorrow.clone()]), (1, 1));
+        let overnight = ev("overnight", "", WED - H, 15 * 60);
+        assert_eq!(position(&[overnight, tomorrow]), (0, 0));
+
+        let ending_now = ev("ending now", "", WED + 13 * H, 20);
+        assert_eq!(position(&[ending_now, events[3].clone()]), (0, 0));
+    }
+
+    #[test]
+    fn initial_position_keeps_selected_appointment_visible() {
+        let overnight = ev("overnight", "", WED - H, 15 * 60);
+        let today: Vec<Event> = (0..10).map(|i| ev(&format!("ended {i}"), "", WED + i * 60, 1)).collect();
+        let selected = ev("next", "", WED + DAY, 60);
+        let mut events = vec![overnight.clone()];
+        events.extend(today.iter().cloned());
+        events.push(selected.clone());
+        let listed = rows(&events, "", WED_NOW, JST);
+        // 昨日から続く予定が選ばれる場合は, その行を先頭にする.
+        assert_eq!(initial_position(&listed, WED_NOW, JST, 8), (0, 0));
+
+        let rows = rows(&[today, vec![selected]].concat(), "", WED_NOW, JST);
+        let (top, selected) = initial_position(&rows, WED_NOW, JST, 8);
+        assert_eq!(selected, 10);
+        assert_eq!(top, 3);
+        assert!(selected >= top && selected < top + 8);
+    }
+
+    #[test]
+    fn cache_reads_and_writes_calendar_json() {
+        let json = br#"{"read_at":1796185200,"events":[{"subject":"Meeting","location":"Room A","start":1796217600,"end":1796221200,"all_day":false,"entry_id":"id-1"}]}"#;
+        let cache = Cache::from_json(json).unwrap();
+        assert_eq!(cache, Cache {
+            read_at: 1_796_185_200,
+            events: vec![Event {
+                subject: "Meeting".into(), location: "Room A".into(), start: 1_796_217_600, end: 1_796_221_200,
+                all_day: false, entry_id: "id-1".into(),
+            }],
+        });
+        let value = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+        assert_eq!(value(&cache.to_json().unwrap()), value(json));
+        assert_eq!(Cache::from_json(&[b"\xef\xbb\xbf".as_slice(), json].concat()).unwrap(), cache);
+        assert!(Cache::from_json(br#"{"read_at":1796185200,"events":[{}]}"#).is_err());
+        assert!(Cache::from_json(br#"{"read_at":1796185200,"events":["#).is_err());
+    }
+
+    #[test]
     fn empty_and_status_rows() {
         let r = rows(&[], "", now(), JST);
         assert_eq!(r.len(), 1);
+        assert_eq!(r[0].name, "No appointments in the past 7 days or the next 7 days");
         assert_eq!(r[0].action, Action::Copy(String::new()));
         assert_eq!(reading_row().name, "Reading Outlook…");
         let e = error_row("Outlook is not installed");

@@ -1,6 +1,7 @@
 //! `%APPDATA%\Hikidashi`のファイル(設定, 状態, 学習, 履歴)と, 環境変数の展開.
 
 use super::util::{from_wide, WStr};
+use hikidashi_core::calendar::Cache;
 use hikidashi_core::config::{self, Config, ConfigError};
 use hikidashi_core::hotkey::State;
 use hikidashi_core::learn::{History, Learn};
@@ -84,21 +85,30 @@ fn read(name: &str) -> Option<String> {
 
 /// 書き込みは一時ファイルに書いてから置き換える(途中で落ちても壊れないように)
 fn write(name: &str, text: &str) {
+    let _ = write_atomic(name, text.as_bytes());
+}
+
+fn write_atomic(name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!("{name}.tmp"));
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(name));
-    }
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, dir.join(name))
 }
 
 /// 設定画面で保存する(K16). 一時ファイルに書いてから置き換える
 pub fn write_config(text: &str) -> Result<(), String> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join("config.toml.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join("config.toml")).map_err(|e| e.to_string())
+    write_atomic("config.toml", text.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub fn load_calendar() -> Result<Cache, String> {
+    let bytes = std::fs::read(data_dir().join("calendar.json")).map_err(|e| e.to_string())?;
+    Cache::from_json(&bytes).map_err(|e| e.to_string())
+}
+
+pub fn save_calendar(cache: &Cache) -> Result<(), String> {
+    let bytes = cache.to_json().map_err(|e| e.to_string())?;
+    write_atomic("calendar.json", &bytes).map_err(|e| e.to_string())
 }
 
 /// 設定を読む. なければひな形を書く. 書き間違いがあれば初期値とエラーの文を返す.

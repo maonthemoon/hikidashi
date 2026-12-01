@@ -1,9 +1,9 @@
 //! Outlookの予定(`cal `, K62). COMのlate binding(`IDispatch`)で, 裏のスレッドで読んで開く.
 //! 絞り込みと行の文字は`hikidashi_core::calendar`.
 
-use super::util::{from_wide, WStr};
+use super::util::{from_wide, now_secs, tz_offset_secs, WStr};
 use super::{storage, system};
-use hikidashi_core::calendar::{self, Event};
+use hikidashi_core::calendar::{self, Cache, Event};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -15,6 +15,8 @@ use windows::Win32::System::Com::{
     DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO,
 };
 use windows::Win32::System::Ole::DISPID_PROPERTYPUT;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
 use windows::Win32::System::Variant::{VariantChangeType, VariantClear, VAR_CHANGE_FLAGS, VARENUM, VARIANT, VT_BOOL, VT_BSTR, VT_DATE, VT_DISPATCH, VT_I4};
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, ASFW_ANY};
 
@@ -29,59 +31,128 @@ const LCID_USER: u32 = 0x0400;
 /// 読む予定を探すときに見る件数の上限(範囲の外のものを飛ばしても, これで止める)
 const MAX_SCAN: usize = 5000;
 
-/// 読んだ結果の覚え
+/// 画面に出す結果はUIスレッドで差し替える. 裏でOutlookを読む間も前回の予定を使える.
 #[derive(Default)]
-pub struct CalState {
-    pub events: Option<Arc<Vec<Event>>>,
-    pub fetched: Option<Instant>,
+pub struct Cal {
+    pub cache: Option<Cache>,
+    cache_checked: bool,
+    fetched: Option<Instant>,
     pub running: bool,
     /// 読めなかったときの理由の短い文(読めたらNone)
     pub error: Option<String>,
+    pending: Arc<Mutex<Option<Result<Cache, String>>>>,
 }
 
-pub type Cal = Arc<Mutex<CalState>>;
-
-/// 前に読んでから5分以上たっていれば(初めてなら必ず), 裏で読む. 読み終えたら`hwnd`に`WM_APP_CALENDAR`を送る
-pub fn ensure(cal: &Cal, hwnd: HWND) {
-    {
-        let mut g = cal.lock().unwrap();
-        let stale = g.fetched.is_none_or(|t| t.elapsed().as_secs() >= REFRESH_SECS);
-        if g.running || !stale {
+impl Cal {
+    pub fn load_cache(&mut self) {
+        if self.cache_checked {
             return;
         }
-        g.running = true;
+        self.cache_checked = true;
+        match storage::load_calendar() {
+            Ok(cache) => {
+                let read_at = local_read_at(cache.read_at).map_or_else(|| "unknown time".into(), |t| {
+                    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+                });
+                storage::log(&format!("calendar: loaded {} appointments from the cache (read at {read_at})", cache.events.len()));
+                self.cache = Some(cache);
+            }
+            Err(e) => storage::log(&format!("calendar: could not load calendar.json: {e}")),
+        }
     }
-    let (shared, h) = (cal.clone(), hwnd.0 as isize);
-    let spawned = std::thread::Builder::new().name("outlook-read".into()).spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+    /// 読めてから5分たったら読み直す. 失敗のあとは一覧を開き直すまで待つ.
+    pub fn begin_read(&mut self, opening: bool) -> bool {
+        if self.running || (self.error.is_some() && !opening) || self.fetched.is_some_and(|t| t.elapsed().as_secs() < REFRESH_SECS) {
+            return false;
         }
-        let t0 = Instant::now();
-        let r = read(super::util::now_secs(), super::util::tz_offset_secs());
-        unsafe { CoUninitialize() };
-        let mut g = shared.lock().unwrap();
-        g.running = false;
-        g.fetched = Some(Instant::now());
-        match r {
-            Ok(v) => {
-                storage::log(&format!("calendar: read {} appointments in {} ms", v.len(), t0.elapsed().as_millis()));
-                g.events = Some(Arc::new(v));
-                g.error = None;
+        self.running = true;
+        true
+    }
+
+    /// 前回の予定を画面に出してから, 裏のスレッドを立ち上げる.
+    pub fn read_in_background(&self, hwnd: HWND) {
+        let (pending, h) = (self.pending.clone(), hwnd.0 as isize);
+        let spawned = std::thread::Builder::new().name("outlook-read".into()).spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            Err(f) => {
-                storage::log(&format!("calendar: {}: {}", f.reason, f.detail));
-                g.events = None;
-                g.error = Some(f.reason.to_string());
+            let t0 = Instant::now();
+            let r = read(now_secs(), tz_offset_secs());
+            let read_at = now_secs();
+            unsafe { CoUninitialize() };
+            let result = match r {
+                Ok(events) => {
+                    storage::log(&format!("calendar: read {} appointments in {} ms", events.len(), t0.elapsed().as_millis()));
+                    let cache = Cache { read_at, events };
+                    if let Err(e) = storage::save_calendar(&cache) {
+                        storage::log(&format!("calendar: could not save calendar.json: {e}"));
+                    }
+                    Ok(cache)
+                }
+                Err(f) => {
+                    storage::log(&format!("calendar: {}: {}", f.reason, f.detail));
+                    Err(f.reason.to_string())
+                }
+            };
+            *pending.lock().unwrap() = Some(result);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_CALENDAR, WPARAM(0), LPARAM(0));
+            }
+        });
+        if let Err(e) = spawned {
+            storage::log(&format!("calendar: could not start a thread: {e}"));
+            *self.pending.lock().unwrap() = Some(Err("Could not read the calendar".into()));
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_CALENDAR, WPARAM(0), LPARAM(0));
             }
         }
-        drop(g);
-        unsafe {
-            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_CALENDAR, WPARAM(0), LPARAM(0));
+    }
+
+    /// 読み終えた結果を受け取る. 予定を差し替えたときはtrue.
+    pub fn finish(&mut self) -> bool {
+        let Some(result) = self.pending.lock().unwrap().take() else { return false };
+        self.running = false;
+        match result {
+            Ok(cache) => {
+                self.cache = Some(cache);
+                self.fetched = Some(Instant::now());
+                self.error = None;
+                true
+            }
+            Err(reason) => {
+                self.fetched = None;
+                self.error = Some(reason);
+                false
+            }
         }
-    });
-    if let Err(e) = spawned {
-        storage::log(&format!("calendar: could not start a thread: {e}"));
-        cal.lock().unwrap().running = false;
+    }
+}
+
+fn local_read_at(read_at: u64) -> Option<SYSTEMTIME> {
+    let (year, month, day, hour, minute) = calendar::parts(read_at.try_into().ok()?);
+    let utc = SYSTEMTIME {
+        wYear: year.try_into().ok()?,
+        wMonth: month as u16,
+        wDay: day as u16,
+        wHour: hour as u16,
+        wMinute: minute as u16,
+        wSecond: (read_at % 60) as u16,
+        ..Default::default()
+    };
+    let mut local = SYSTEMTIME::default();
+    unsafe { SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local) }.ok()?;
+    Some(local)
+}
+
+pub fn read_time_label(read_at: u64) -> Option<String> {
+    let t = local_read_at(read_at)?;
+    let now = unsafe { GetLocalTime() };
+    let hm = format!("{:02}:{:02}", t.wHour, t.wMinute);
+    if (t.wYear, t.wMonth, t.wDay) == (now.wYear, now.wMonth, now.wDay) {
+        Some(hm)
+    } else {
+        Some(format!("{}/{} {hm}", t.wMonth, t.wDay))
     }
 }
 
@@ -135,7 +206,7 @@ fn read_items(app: &IDispatch, now: u64, tz: i64) -> Result<Vec<Event>, String> 
     call(&items, "Sort", vec![Var::str("[Start]")])?;
     put(&items, "IncludeRecurrences", Var::bool(true))?;
     let (from, to) = calendar::read_window(now, tz);
-    let filter = format!("[Start] < '{}' AND [End] > '{}'", locale_datetime(to), locale_datetime(from));
+    let filter = format!("[Start] < '{}' AND [End] >= '{}'", locale_datetime(to), locale_datetime(from));
     let found = obj(&items, "Restrict", vec![Var::str(&filter)]).map_err(|e| format!("{e} (filter: {filter})"))?;
     let mut out = vec![];
     let mut next = call(&found, "GetFirst", vec![])?.dispatch();
@@ -148,8 +219,8 @@ fn read_items(app: &IDispatch, now: u64, tz: i64) -> Result<Vec<Event>, String> 
         match event_of(&it) {
             // 始まりで並んでいるので, 範囲の後ろに出たら終わり
             Ok(e) if e.start >= to => break,
-            Ok(e) if e.end.max(e.start) <= from => {}
-            Ok(e) => out.push(e),
+            Ok(e) if calendar::overlaps(&e, from, to) => out.push(e),
+            Ok(_) => {}
             Err(e) => storage::log(&format!("calendar: skipped an item: {e}")),
         }
         next = call(&found, "GetNext", vec![])?.dispatch();

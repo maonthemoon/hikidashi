@@ -473,19 +473,19 @@ pub fn paint(app: &mut App) {
         } else if !app.rows.is_empty() {
             y += pad;
             let vis = app.visible_rows();
-            let top = app.top.min(app.rows.len().saturating_sub(vis));
+            let top = app.top;
             let rows: Vec<Row> = app.rows[top..top + vis].to_vec();
             let list_top = y;
             for (i, row) in rows.iter().enumerate() {
                 draw_row(mem, app, row, top + i, top + i == app.sel && !app.nothing_selected(), pad, y, w);
                 y += s(ROW_H, d);
             }
-            // 9行目からあるときは, 右端に細いスクロールの印を描く(C2)
-            if app.rows.len() > vis && vis > 0 {
+            // 画面の外に行があるときは, 右端に細いスクロールの印を描く(C2)
+            let max_top = app.max_top();
+            if max_top > 0 && vis > 0 {
                 let track = (vis as i32) * s(ROW_H, d);
                 let thumb = (track * vis as i32 / app.rows.len() as i32).max(s(16, d));
-                let max_top = (app.rows.len() - vis) as i32;
-                let ty = list_top + (track - thumb) * top as i32 / max_top.max(1);
+                let ty = list_top + (track - thumb) * top as i32 / max_top as i32;
                 let bw = s(3, d).max(2);
                 let x = w - s(4, d) - bw / 2;
                 round_fill(mem, &RECT { left: x, top: ty, right: x + bw, bottom: ty + thumb }, bw, pal().border);
@@ -679,25 +679,33 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
     let nx = row_text_left(pad, d);
     let max_w = tx - s(12, d) - nx;
     let name_h = text_height(hdc, app.fonts.name);
+    let ended = matches!(row.action, Action::Appointment { ended: true, .. });
+    let p = pal();
     let (name, sub, color) = if confirm {
         let action = app.confirm.as_deref().and_then(SysAction::from_id);
-        (action.map_or("", |a| a.confirm_text()), "Esc to cancel", pal().accent_text)
+        (action.map_or("", |a| a.confirm_text()), "Esc to cancel", p.accent_text)
     } else {
-        (row.name.as_str(), row.sub.as_str(), if bad { pal().danger } else { pal().text })
+        let color = if ended { p.text_tertiary } else if bad { p.danger } else { p.text };
+        (row.name.as_str(), row.sub.as_str(), color)
     };
     let positions = if confirm { &[][..] } else { &row.positions };
-    let accent_match = is_dark() && !selected && !confirm;
+    let accent_match = is_dark() && !selected && !confirm && !ended;
     if sub.is_empty() {
         draw_name(hdc, app, name, positions, nx, y + (rh - name_h) / 2, max_w, color, confirm, accent_match);
     } else {
         let (top, mut src) = row_text_rect(hdc, app, y, nx, nx + max_w, name_h);
         draw_name(hdc, app, name, positions, nx, top, max_w, color, confirm, accent_match);
+        let sub_color = if ended {
+            mix(p.text_tertiary, if selected { p.bg_muted } else { p.bg }, 0.5)
+        } else {
+            p.text_tertiary
+        };
         if !confirm && (row.sub_full_path.is_some() || !row.sub_bold.is_empty()) {
             let runs = sub_runs(app, row);
-            draw_runs(hdc, &runs, app.fonts.sub, src.left, src.top, max_w, pal().text_tertiary, row.sub_full_path.is_some());
+            draw_runs(hdc, &runs, app.fonts.sub, src.left, src.top, max_w, sub_color, row.sub_full_path.is_some());
         } else {
             let flags = if !confirm && uses_path_ellipsis(row) { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
-            draw_text(hdc, app.fonts.sub, sub, pal().text_tertiary, &mut src, flags);
+            draw_text(hdc, app.fonts.sub, sub, sub_color, &mut src, flags);
         }
     }
 }

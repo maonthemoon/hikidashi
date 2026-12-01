@@ -31,6 +31,7 @@ mod util;
 mod winlist;
 
 use hikidashi_core::builtin::{self, SysAction};
+use hikidashi_core::calendar;
 use hikidashi_core::clip::{ClipHistory, ClipKind};
 use hikidashi_core::snapshot::{SnapRow, Snapshots};
 use hikidashi_core::scripts::{self as cscripts, RunOutcome, Script};
@@ -260,6 +261,8 @@ pub struct App {
     clip_ignore: Option<u32>,
     /// Outlookの予定(`cal `. K62)
     cal: outlook::Cal,
+    /// `cal`の一覧を開いているときの, 最初に見せる行. 行が少なくてもここまでスクロールできる.
+    calendar_top: Option<usize>,
     /// 窓を出す前に前面にあった窓. 窓が出ているときに選んだ文字を読むとき, ここへ戻す
     prev_fg: isize,
     /// 窓が出ているときに選んだ文字のホットキーが押された時刻. 修飾キーが離れるのを待っている
@@ -491,6 +494,9 @@ impl App {
         let input = self.input();
         let text = self.edit_text();
         let query = self.search_query(&input, &text);
+        if self.mode != Mode::Calendar || text.trim() == ":stats" {
+            self.calendar_top = None;
+        }
         if text.trim() == ":stats" {
             self.rows = self.stats_rows();
             self.log_search_results(&text, query.0, SearchFiles::NotSearched, &self.rows);
@@ -498,6 +504,18 @@ impl App {
             self.top = 0;
             self.pending = None;
             self.layout();
+            return;
+        }
+        if self.mode == Mode::Calendar {
+            let opening = self.calendar_top.is_none();
+            self.searcher.cancel();
+            self.pending = None;
+            self.cal.load_cache();
+            let read = self.cal.begin_read(opening);
+            self.show_calendar_rows(&text, opening);
+            if read {
+                self.cal.read_in_background(self.hwnd);
+            }
             return;
         }
         // ヘルプ, 履歴, 最近のもの, スクリプトの一覧は, ファイルの検索を使わず, すぐ出す
@@ -600,9 +618,6 @@ impl App {
             self.snap_view = None;
             return Some(hikidashi_core::snapshot::rows(&self.snaps, text, util::now_secs(), util::tz_offset_secs()));
         }
-        if self.mode == Mode::Calendar {
-            return Some(self.calendar_rows(text));
-        }
         // 計算のモードの中でも, 計算の拡張(`mipi `)は使える(K43)
         if self.mode == Mode::Calc {
             if let Some(r) = self.ext_rows(text) {
@@ -634,16 +649,44 @@ impl App {
         })
     }
 
-    /// `cal `の一覧. 古ければ裏で読み直し, 読んでいる間は前の結果で出す(K62)
-    fn calendar_rows(&mut self, text: &str) -> Vec<Row> {
-        use hikidashi_core::calendar;
-        outlook::ensure(&self.cal, self.hwnd);
-        let g = self.cal.lock().unwrap();
-        match (&g.events, &g.error) {
-            (Some(ev), _) => calendar::rows(ev, text, util::now_secs(), util::tz_offset_secs()),
-            (None, Some(e)) if !g.running => vec![calendar::error_row(e)],
-            _ => vec![calendar::reading_row()],
+    fn show_calendar_rows(&mut self, text: &str, log: bool) {
+        let (now, tz) = (util::now_secs(), util::tz_offset_secs());
+        let events = self.cal.cache.as_ref().map_or(&[][..], |cache| cache.events.as_slice());
+        let rows = if !events.is_empty() || (!self.cal.running && self.cal.error.is_none()) {
+            calendar::rows(events, text, now, tz)
+        } else if self.cal.running {
+            vec![calendar::reading_row()]
+        } else {
+            vec![calendar::error_row(self.cal.error.as_deref().unwrap_or_default())]
+        };
+        let (top, selected) = if text.trim().is_empty() { calendar::initial_position(&rows, now, tz, router::VISIBLE_ROWS) } else { (0, 0) };
+        // 同じシリーズの別の回を選ばないよう, 始まりの時刻も照合する.
+        let keep = if self.user_moved {
+            match self.rows.get(self.sel).map(|r| &r.action) {
+                Some(Action::Appointment { entry_id, start, .. }) => rows.iter().position(|r| {
+                    matches!(&r.action, Action::Appointment { entry_id: id, start: t, .. } if id == entry_id && t == start)
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.log_search_results(text, Mode::Calendar, SearchFiles::NotSearched, &rows);
+        self.rows = rows;
+        self.tables.clear();
+        self.calendar_top = Some(top);
+        if let Some(i) = keep {
+            self.sel = i;
+            self.ensure_visible();
+        } else {
+            self.user_moved = false;
+            self.sel = selected;
+            self.top = top;
         }
+        if log {
+            storage::log(&format!("calendar: showing {} rows (top {}, selected {})", self.rows.len(), self.top, self.sel));
+        }
+        self.layout();
     }
 
     /// 新しい行にする. 選んでいた項目がまだあれば選んだままにする
@@ -723,6 +766,17 @@ impl App {
         }
         if self.composing() {
             return None;
+        }
+        if self.calendar_top.is_some() && self.menu.is_none() {
+            if let Some(cache) = self.cal.cache.as_ref().filter(|cache| !cache.events.is_empty()) {
+                if self.cal.running {
+                    return Some((i18n::tr("Updating from Outlook…"), false));
+                }
+                if self.cal.error.is_some() {
+                    let time = outlook::read_time_label(cache.read_at).unwrap_or_else(|| "unknown time".into());
+                    return Some((i18n::tr(&format!("Could not read Outlook · showing appointments read at {time}")), true));
+                }
+            }
         }
         let st = self.shared.status.lock().unwrap();
         let parts: Vec<&str> = st.iter().filter(|s| !s.is_empty()).map(String::as_str).collect();
@@ -936,6 +990,7 @@ impl App {
         }
         self.script_view = false;
         self.snap_view = None;
+        self.calendar_top = None;
         self.ext.reset();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -1247,21 +1302,29 @@ impl App {
 
     /// 窓に見えている行の数(最大8行. C2)
     pub fn visible_rows(&self) -> usize {
-        self.rows.len().min(router::VISIBLE_ROWS)
+        self.rows.len().saturating_sub(self.top).min(router::VISIBLE_ROWS)
+    }
+
+    fn max_top(&self) -> usize {
+        self.rows.len().saturating_sub(router::VISIBLE_ROWS).max(self.calendar_top.unwrap_or(0))
     }
 
     /// 選んでいる行が見えるようにスクロールする
     fn ensure_visible(&mut self) {
         let old_top = self.top;
+        let old_visible = self.visible_rows();
         let vis = router::VISIBLE_ROWS;
         if self.sel < self.top {
             self.top = self.sel;
         } else if self.sel >= self.top + vis {
             self.top = self.sel + 1 - vis;
         }
-        self.top = self.top.min(self.rows.len().saturating_sub(vis));
+        self.top = self.top.min(self.max_top());
         if self.top != old_top {
             self.hide_path_tip();
+            if self.calendar_top.is_some() && self.visible_rows() != old_visible {
+                self.layout();
+            }
         }
     }
 
@@ -1290,24 +1353,28 @@ impl App {
 
     /// ホイールで見える範囲を動かす. 選びは見えている行の中に収める(C2)
     fn scroll(&mut self, lines: i32) {
-        if self.composing() || self.menu.is_some() || self.rows.len() <= router::VISIBLE_ROWS {
+        if self.composing() || self.menu.is_some() || self.rows.is_empty() {
             return;
         }
-        let max_top = (self.rows.len() - router::VISIBLE_ROWS) as i32;
-        let top = (self.top as i32 + lines).clamp(0, max_top) as usize;
+        let top = (self.top as i32 + lines).clamp(0, self.max_top() as i32) as usize;
         if top == self.top {
             return;
         }
         self.hide_path_tip();
+        let old_visible = self.visible_rows();
         self.top = top;
-        let last = top + router::VISIBLE_ROWS - 1;
+        let last = top + self.visible_rows() - 1;
         if self.sel < top || self.sel > last {
             self.sel = self.sel.clamp(top, last);
             self.user_moved = true;
             self.confirm = None;
         }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        if self.visible_rows() != old_visible {
+            self.layout();
+        } else {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
     }
 
@@ -1562,8 +1629,9 @@ impl App {
         } else {
             let n = self.rows.len() as i32;
             if n > 0 {
-                self.sel = ((self.sel as i32 + delta).rem_euclid(n)) as usize;
-                self.user_moved = true;
+                let selected = ((self.sel as i32 + delta).rem_euclid(n)) as usize;
+                self.user_moved |= selected != self.sel || self.calendar_top.is_none();
+                self.sel = selected;
                 self.ensure_visible();
             }
             self.confirm = None;
@@ -1790,6 +1858,7 @@ impl App {
         self.confirm = None;
         self.message = None;
         self.mode = Mode::All;
+        self.calendar_top = None;
         self.searcher.cancel();
         self.pending = None;
         self.set_edit_text("");
@@ -2388,6 +2457,7 @@ impl App {
         self.capture_sel = selection;
         self.capture = true;
         self.mode = Mode::All;
+        self.calendar_top = None;
         self.set_edit_text("");
         self.rows.clear();
         self.top = 0;
@@ -3688,14 +3758,19 @@ impl App {
         }
     }
 
-    /// `list`のスクリプトの結果がそろった. その一覧を見ているなら出し直す
-    /// Outlookの予定を読み終えた. 窓が出ていて`cal `のままなら一覧を作り直す
+    /// Outlookの結果を受け取り, 一覧を開いていれば表示に反映する.
     fn on_calendar(&mut self) {
-        if self.visible() && !self.composing() && self.menu.is_none() && self.mode == Mode::Calendar {
-            self.refresh();
+        let replaced = self.cal.finish();
+        if self.visible() && self.calendar_top.is_some() {
+            if replaced || self.cal.cache.as_ref().is_none_or(|cache| cache.events.is_empty()) {
+                self.show_calendar_rows(&self.edit_text(), true);
+            } else {
+                self.layout();
+            }
         }
     }
 
+    /// `list`のスクリプトの結果がそろった. その一覧を見ているなら出し直す
     fn on_script_list(&mut self) {
         if self.visible() && !self.composing() && !self.script_view && self.menu.is_none() && self.mode == Mode::All {
             let text = self.edit_text();
@@ -4544,6 +4619,7 @@ pub fn run() {
         clip_listening: false,
         clip_ignore: None,
         cal: Default::default(),
+        calendar_top: None,
         prev_fg: 0,
         selection_wait: None,
         scripts: vec![],

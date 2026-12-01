@@ -146,7 +146,7 @@ pub enum Action {
     /// スクリプトの出力の1行. `Enter`でその行をコピー
     ScriptLine(String),
     /// Outlookの予定(K62). `Enter`でOutlookで開く. `copy`は`→`のメニューのCopyで入れる1行
-    Appointment { entry_id: String, copy: String },
+    Appointment { entry_id: String, start: i64, ended: bool, copy: String },
     /// 自分で登録したエイリアスの1件(K91. `? alias`の一覧). `query`なら入力欄を`keyword `にして続きを待つ(`{q}`. K92).
     /// そうでなければ`then`(キーワードを打って`Enter`したのと同じ動き)を行う. `space`は後ろに文字を取るか(`{q}`か`{q?}`. 右端の`␣`と`Tab`)
     Alias { keyword: String, query: bool, space: bool, then: Box<Action> },
