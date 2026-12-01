@@ -4337,6 +4337,8 @@ pub fn run() {
         return;
     }
     let autostart = std::env::args().any(|a| a == "--autostart");
+    // 使うフォント(Noto Sans JPがなければYu Gothic UIなど. 見た目の違いを調べるため)
+    storage::log(&format!("fonts: {} (icons: {})", paint::body_face(), paint::icon_face()));
 
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let wc = WNDCLASSEXW {
