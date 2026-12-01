@@ -1100,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn mitsu_ranks_the_file_above_the_folder() {
+    fn mitsu_ranks_the_exact_folder_above_a_longer_file() {
         let dict = crate::migemo::Dict::parse("みつもり /見積/");
         let mut w = world();
         let root = w.table.push(None, r"C:\work", true, 0);
@@ -1108,9 +1108,34 @@ mod tests {
         w.table.push(Some(root), "見積_v3.xlsx", false, 0);
 
         let (_, rows) = run_query_with_dict(&w, "mitsu", None, Some(&dict));
-        assert_eq!(names(&rows), ["見積_v3.xlsx", "見積"]);
+        assert_eq!(names(&rows), ["見積", "見積_v3.xlsx"]);
+        assert_eq!(rows[0].tag, "folder");
+        assert_eq!(rows[1].tag, "file");
+    }
+
+    #[test]
+    fn file_ranks_above_folder_when_names_match_equally() {
+        let mut w = world();
+        let root = w.table.push(None, r"C:\work", true, 0);
+        w.table.push(Some(root), "quota_a", true, 0);
+        w.table.push(Some(root), "quota_b", false, 0);
+
+        let (_, rows) = run_query(&w, "quota", None);
+        assert_eq!(names(&rows)[..2], ["quota_b", "quota_a"]);
         assert_eq!(rows[0].tag, "file");
-        assert_eq!(rows[1].tag, "folder");
+    }
+
+    #[test]
+    fn many_similar_files_do_not_hide_an_exact_folder() {
+        let mut w = world();
+        let root = w.table.push(None, r"C:\work", true, 0);
+        for i in 0..120 {
+            w.table.push(Some(root), &format!("report_{i:03}.txt"), false, 0);
+        }
+        w.table.push(Some(root), "reports", true, 0);
+
+        let (_, rows) = run_query(&w, "report", None);
+        assert!(rows.iter().take(3).any(|row| row.name == "reports" && row.tag == "folder"), "{:?}", names(&rows));
     }
 
     #[test]
@@ -1710,7 +1735,7 @@ mod tests {
         assert_eq!(row.name, "Open dotfile");
         let ScoreParts { matched, kind, exact, learn } = row.parts;
         assert!(matched > 0);
-        assert_eq!(kind, 6);
+        assert_eq!(kind, 2);
         assert_eq!(exact, 200);
         assert_eq!(learn, w.learn.boost("dot", &key, 0));
         assert_eq!(row.score, matched + kind + exact + learn);
@@ -1728,7 +1753,7 @@ mod tests {
         assert_eq!(row.name, "Documents");
         let ScoreParts { matched, kind, exact, learn } = row.parts;
         assert!(matched > 0);
-        assert_eq!(kind, 3);
+        assert_eq!(kind, 1);
         assert_eq!(exact, 0);
         assert_eq!(learn, w.learn.boost("doc", key, 0));
         assert_eq!(row.score, matched + kind + exact + learn);
@@ -1758,7 +1783,7 @@ mod tests {
         assert_eq!(rows[0].name, name);
         assert_eq!(rows[0].learn_key.as_deref(), Some(key));
         assert_eq!(rows[0].parts.learn, w.learn.boost("report", key, 0));
-        assert_eq!(rows[0].parts.kind, 12);
+        assert_eq!(rows[0].parts.kind, 3);
         assert_eq!(rows[0].score, rows[0].parts.matched + rows[0].parts.kind + rows[0].parts.learn);
         assert!(rows.iter().all(|row| row.name != "notes_00000.txt"));
     }

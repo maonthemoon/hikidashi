@@ -4,8 +4,8 @@
 use crate::fuzzy::{self, lower_str, MatchTier};
 use crate::search::{match_name, match_rank, Prepared, TopK};
 
-/// アプリ名の先頭に一致したら, ファイルの種類の加点より大きい点を足す.
-const BONUS_APP_NAME_PREFIX: i32 = 16;
+/// アプリ名の先頭に一致したら, ファイルの種類の加点より少し大きい点を足す(ファイルより4点上).
+const BONUS_APP_NAME_PREFIX: i32 = 7;
 
 /// 項目の種類. 右端に出す文字(K9)もここで決める.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,13 +22,15 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// 種類ごとの小さな加点. 同じくらい一致したら, ファイル > ブックマーク > フォルダー > アプリの順にする(K96).
+    /// 種類ごとの小さな加点. 名前の合い方がほぼ同じときだけ, ファイル > ブックマーク > フォルダー > アプリの順にする(K96).
+    /// 名前の合い方の差(短い名前, ぴったりの名前で1〜2点)より大きくしない. 大きいと, 名前の似たファイルが多いときに
+    /// 名前がぴったりのフォルダーが一覧から消える(K98).
     pub(crate) fn search_weight(self) -> i32 {
         match self {
-            Kind::File => 12,
-            Kind::Bookmark => 8,
-            Kind::Command => 6,
-            Kind::Folder => 3,
+            Kind::File => 3,
+            Kind::Bookmark => 2,
+            Kind::Command => 2,
+            Kind::Folder => 1,
             Kind::App | Kind::Window | Kind::Process => 0,
             Kind::Setting | Kind::System => -6,
         }
