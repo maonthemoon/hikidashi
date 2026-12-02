@@ -438,7 +438,7 @@ mod tests {
                 confirm.push(row.name.as_str());
             }
         }
-        assert_eq!(confirm, ["Restart", "Shut down", "Sign out"]);
+        assert_eq!(confirm, ["Empty Recycle Bin", "Restart", "Shut down", "Sign out"]);
     }
 
     #[test]

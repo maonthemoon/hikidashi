@@ -1,6 +1,7 @@
 //! killの一覧をexeごとに作る.
 
 use crate::catalog::{Item, Kind};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub struct Proc {
@@ -194,6 +195,23 @@ pub fn items(procs: Vec<Proc>, wins: Vec<WinInfo>, own: u32, mut describe: impl 
     out
 }
 
+/// 一覧に出したプロセスを終わらせる前に表示する2行目.
+pub fn confirmation(item: &Item) -> Option<Cow<'static, str>> {
+    if item.kind != Kind::Process || ExplorerAction::from_target(&item.target).is_some() {
+        return None;
+    }
+    if item.data > 1 {
+        return Some(format!("Press Enter again to end {} processes", item.data).into());
+    }
+    // keysの先頭はexe名で, そのあとに窓のタイトルが続く.
+    (item.keys.len() == 1).then(|| "Press Enter again to end it".into())
+}
+
+/// 複数のプロセスを終わらせる行の右端に, 数も出す.
+pub fn counted_tag(item: &Item) -> Option<String> {
+    (item.kind == Kind::Process && item.data > 1).then(|| format!("kill {}", item.data))
+}
+
 fn display_name(exe: &str, path: &str, describe: impl FnOnce(&str) -> Option<String>) -> String {
     let description = if path.is_empty() { None } else { describe(path) };
     description.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| exe.to_string())
@@ -361,6 +379,28 @@ mod tests {
         assert_eq!(rows[0].target, "5,6");
         assert_eq!(rows[0].data, 2);
         assert_eq!(rows[0].args, r"C:\Office\EXCEL.EXE");
+    }
+
+    #[test]
+    fn confirms_multiple_processes_and_windowless_processes() {
+        let mut rows = items(
+            vec![proc(5, "multi.exe", ""), proc(6, "multi.exe", ""), proc(7, "background.exe", ""), proc(8, "single.exe", "")],
+            vec![win(5, "First window"), win(6, "Second window"), win(8, "No window")],
+            42,
+            |_| None,
+        );
+        add_explorer(&mut rows, &[folder(10, "Documents", false), folder(11, "Pictures", false)], Some(10), false, String::new(), |_| None);
+
+        for (exe, prompt, tag) in [
+            ("multi.exe", Some("Press Enter again to end 2 processes"), Some("kill 2")),
+            ("background.exe", Some("Press Enter again to end it"), None),
+            ("single.exe", None, None),
+            ("explorer.exe", None, None),
+        ] {
+            let item = rows.iter().find(|item| item.keys[0] == exe).unwrap();
+            assert_eq!(confirmation(item).as_deref(), prompt, "{exe}");
+            assert_eq!(counted_tag(item).as_deref(), tag, "{exe}");
+        }
     }
 
     #[test]

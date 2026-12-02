@@ -500,7 +500,7 @@ impl Default for Files {
             exclude: [
                 // `target`, `obj`は入れない(自分で作った同じ名前のフォルダーまで外れるため. K32)
                 "AppData", "node_modules", ".git", ".svn", ".hg", "__pycache__", ".venv", "venv", ".cache", ".npm", ".cargo", ".rustup", ".local",
-                "$RECYCLE.BIN", "System Volume Information", "NTUSER.DAT", "ntuser.dat.LOG1", "ntuser.dat.LOG2", ".vs",
+                "$RECYCLE.BIN", "System Volume Information", "NTUSER.DAT*", ".vs",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -972,6 +972,7 @@ mod tests {
         assert_eq!(c, Config::default());
         assert_eq!(c.prefix.file, "f");
         assert!(c.files.exclude.contains(&"AppData".to_string()));
+        assert_eq!(c.files.exclude.iter().filter(|n| n.to_ascii_lowercase().starts_with("ntuser.dat")).collect::<Vec<_>>(), ["NTUSER.DAT*"]);
         // 普通の言葉の名前は初期値に入れない(K32)
         for w in ["target", "obj"] {
             assert!(!c.files.exclude.iter().any(|n| n == w));

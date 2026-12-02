@@ -607,16 +607,15 @@ fn calc_rows(c: &calc::Calc) -> Vec<Row> {
         .collect()
 }
 
-/// ヒットなしのときの行(B5): `Enter`でChatGPT. 2行目にGoogleで探すキーを出す
+/// ヒットなしのときの行(B5): 2行目にChatGPTとGoogleの操作を出す
 pub fn chatgpt_row(text: &str, cfg: &Config) -> Row {
     let key = cfg.keys.label(crate::config::KeyAction::Google);
-    let sub = if !key.is_empty() {
-        format!("No results · {key} for Google")
+    let mut sub = "No results · Enter to ask ChatGPT".to_string();
+    if !key.is_empty() {
+        sub.push_str(&format!(" · {key} for Google"));
     } else if !cfg.prefix.google.is_empty() {
-        format!("No results · Type \"{} \" first for Google", cfg.prefix.google)
-    } else {
-        "No results".into()
-    };
+        sub.push_str(&format!(" · Type \"{} \" first for Google", cfg.prefix.google));
+    }
     Row {
         name: text.trim().to_string(),
         sub,
@@ -846,7 +845,7 @@ fn compact_path(full: &str, differs: &[bool]) -> (String, Vec<(u32, u32)>) {
 
 fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> Vec<Row> {
     let text_trim = text.trim();
-    // 計算の行は計算のモードのときだけ. 答えが出ないときは何も出さない(K50)
+    // 計算モードでは, 答えが出ないときは何も出さない(K50)
     if mode == Mode::Calc {
         return calc::evaluate(text_trim).map(|c| calc_rows(&c)).unwrap_or_default();
     }
@@ -971,8 +970,18 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
     let mut out = head;
     out.extend(rows);
     out.truncate(MAX_ROWS);
-    if out.is_empty() && mode == Mode::All && !filtered {
-        out.push(chatgpt_row(text_trim, ctx.config));
+    if out.is_empty() && mode == Mode::All {
+        // `*`や括弧でファイルを探した場合も, 一致がなければ式として試す.
+        if text_trim.contains(['+', '-', '*', '/', '%', '^'])
+            && text_trim.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-*/().,%^".contains(c))
+        {
+            if let Some(result) = calc::evaluate(text_trim) {
+                return calc_rows(&result);
+            }
+        }
+        if !filtered {
+            out.push(chatgpt_row(text_trim, ctx.config));
+        }
     }
     out
 }
@@ -1459,7 +1468,16 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, Action::Google("明日の天気".into()));
         let (_, rows) = run(&w, "how to rename a git branch");
-        assert_eq!(rows[0].sub, "No results · Ctrl+Alt+Enter for Google");
+        assert_eq!(rows[0].sub, "No results · Enter to ask ChatGPT · Ctrl+Alt+Enter for Google");
+
+        let mut cfg = w.cfg;
+        cfg.keys.google = "Alt+Shift+Enter".into();
+        assert_eq!(chatgpt_row("report", &cfg).sub, "No results · Enter to ask ChatGPT · Shift+Alt+Enter for Google");
+        cfg.keys.google.clear();
+        cfg.prefix.google = "web".into();
+        assert_eq!(chatgpt_row("report", &cfg).sub, "No results · Enter to ask ChatGPT · Type \"web \" first for Google");
+        cfg.prefix.google.clear();
+        assert_eq!(chatgpt_row("report", &cfg).sub, "No results · Enter to ask ChatGPT");
     }
 
     #[test]
@@ -1618,14 +1636,30 @@ mod tests {
     #[test]
     fn numbers_and_calc() {
         let w = world();
-        // ふだんの検索には計算の行を出さない
         let (_, rows) = run(&w, "2024");
         assert_eq!(rows[0].name, "2024_budget.xlsx");
         assert!(rows.iter().all(|r| r.tag != "copy"));
-        let (_, rows) = run(&w, "0x1F");
-        assert!(rows.iter().all(|r| r.tag != "copy"));
-        let (_, rows) = run(&w, "(12+3)*4");
-        assert!(rows.iter().all(|r| r.tag != "copy"));
+        for query in ["x29", "3dB", "0x1F", "report", "1187", "12/0"] {
+            let (_, rows) = run(&w, query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].action, Action::ChatGpt(query.into()));
+        }
+        for (query, answer) in [("1200*1.1", "1320"), ("(3+4)/2", "3.5")] {
+            let (mode, rows) = run(&w, query);
+            assert_eq!(mode, Mode::All);
+            assert_eq!(names(&rows), [answer]);
+            assert_eq!(rows, run_query(&w, query, Some(Mode::Calc)).1);
+        }
+    }
+
+    #[test]
+    fn matching_file_takes_priority_over_arithmetic() {
+        let mut w = world();
+        let root = w.table.push(None, r"C:\calculations", true, 0);
+        let id = w.table.push(Some(root), "1200x1.1", false, 0);
+        let (_, rows) = run(&w, "1200*1.1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, Action::File { table: 0, id });
     }
 
     #[test]

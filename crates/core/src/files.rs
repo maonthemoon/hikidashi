@@ -305,9 +305,17 @@ impl Excludes {
     }
 
     pub fn contains(&self, name: &str) -> bool {
+        if is_windows_user_hive(name) {
+            return true;
+        }
         let l = name.to_lowercase();
         self.names.iter().any(|n| *n == l) || self.patterns.iter().any(|p| glob(p, &l))
     }
+}
+
+fn is_windows_user_hive(name: &str) -> bool {
+    const PREFIX: &str = "NTUSER.DAT";
+    name.get(..PREFIX.len()).is_some_and(|n| n.eq_ignore_ascii_case(PREFIX))
 }
 
 /// `*`(何文字にでも合う)だけの形に合うか
@@ -403,6 +411,9 @@ pub fn table_from_wsl_list(root_unc: &str, list: &str) -> FileTable {
             Some(i) => (&rel[..i], &rel[i + 1..]),
             None => ("", rel),
         };
+        if is_windows_user_hive(name) {
+            continue;
+        }
         let pid = if parent_rel.is_empty() { root } else {
             match dirs.get(parent_rel) {
                 Some(&p) => p,
@@ -508,6 +519,20 @@ mod tests {
         let t = table_from_wsl_list(r"\\wsl.localhost\Ubuntu\home\me", "d project\nd project/work\nf project/work/a.rs\nf .zshrc\n");
         assert_eq!(t.len(), 5);
         assert_eq!(t.path(3), r"\\wsl.localhost\Ubuntu\home\me\project\work\a.rs");
+    }
+
+    #[test]
+    fn windows_user_hive_names_are_excluded_without_config() {
+        let transaction = "NTUSER.DAT{1786e709}.TMContainer00000000000000000001.regtrans-ms";
+        let log = "ntuser.dat.LOG1";
+        let ex = Excludes::new(&[]);
+        assert!(ex.contains(transaction));
+        assert!(ex.contains(log));
+        assert!(!ex.contains("ntuser.txt"));
+
+        let t = table_from_wsl_list(r"\\wsl.localhost\Ubuntu\home\me", &format!("f {transaction}\nf {log}\nf ntuser.txt\n"));
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.name(1), "ntuser.txt");
     }
 
     /// 絞り込みの確認用の表. 更新日時は`NOW`から何日前かで決める.

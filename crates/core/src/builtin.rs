@@ -163,7 +163,7 @@ impl SysAction {
 
     /// `Enter`を2回押したときだけ実行するか(K7)
     pub fn needs_confirm(self) -> bool {
-        matches!(self, SysAction::Restart | SysAction::ShutDown | SysAction::SignOut)
+        matches!(self, SysAction::EmptyRecycleBin | SysAction::Restart | SysAction::ShutDown | SysAction::SignOut)
     }
 
     /// まだ確かめていなければ, 確認を出す操作のIDを返す.
@@ -206,6 +206,7 @@ impl SysAction {
     /// 1回目の`Enter`のあとに出す文
     pub fn confirm_text(self) -> &'static str {
         match self {
+            SysAction::EmptyRecycleBin => "Press Enter again to empty the Recycle Bin",
             SysAction::Restart => "Press Enter again to restart",
             SysAction::ShutDown => "Press Enter again to shut down",
             SysAction::SignOut => "Press Enter again to sign out",
@@ -218,7 +219,7 @@ pub fn system_items() -> Vec<Item> {
     let list: &[(SysAction, &str, &str, &str)] = &[
         (SysAction::Lock, "Lock", "Lock the screen", "ロック 画面ロック"),
         (SysAction::Sleep, "Sleep", "Put the PC to sleep", "スリープ"),
-        (SysAction::EmptyRecycleBin, "Empty Recycle Bin", "Delete everything in the Recycle Bin", "ごみ箱 ゴミ箱 trash"),
+        (SysAction::EmptyRecycleBin, "Empty Recycle Bin", "Delete everything in the Recycle Bin · Press Enter twice", "ごみ箱 ゴミ箱 trash"),
         (SysAction::Restart, "Restart", "Press Enter twice", "再起動 reboot"),
         (SysAction::ShutDown, "Shut down", "Press Enter twice", "シャットダウン shutdown 電源を切る"),
         (SysAction::SignOut, "Sign out", "Press Enter twice", "サインアウト ログオフ logoff logout"),
@@ -283,12 +284,15 @@ mod tests {
 
     #[test]
     fn system_action_waits_for_its_own_confirmation() {
-        for action in [SysAction::Restart, SysAction::ShutDown, SysAction::SignOut] {
+        for action in [SysAction::EmptyRecycleBin, SysAction::Restart, SysAction::ShutDown, SysAction::SignOut] {
+            assert!(action.needs_confirm());
             assert_eq!(action.pending_confirmation(None), Some(action.id()));
             assert_eq!(action.pending_confirmation(Some("sys:lock")), Some(action.id()));
             assert_eq!(action.pending_confirmation(Some(action.id())), None);
         }
         assert_eq!(SysAction::Lock.pending_confirmation(None), None);
+        let empty_bin = system_items().into_iter().find(|item| item.target == SysAction::EmptyRecycleBin.id()).unwrap();
+        assert_eq!(empty_bin.sub, "Delete everything in the Recycle Bin · Press Enter twice");
     }
 }
 

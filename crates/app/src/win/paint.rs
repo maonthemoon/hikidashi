@@ -8,7 +8,9 @@ use super::App;
 use hikidashi_core::builtin::SysAction;
 use hikidashi_core::catalog::Kind;
 use hikidashi_core::help;
-use hikidashi_core::router::{Action, Icon, Mode, Row, Sym};
+use hikidashi_core::kill;
+use hikidashi_core::router::{Action, Icon, Mode, Row, Source, Sym};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
@@ -664,13 +666,18 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
         draw_glyph(hdc, app, g, ix, iy, isz, pal().text_secondary, false);
     }
     // 右端の種類(K9). killはクレイ色
-    let confirm = row_confirm(app, row, selected);
+    let confirmation = row_confirm(app, row, selected);
+    let confirm = confirmation.is_some();
     // `?`の一覧のキーワードの行は, 種類の代わりにキーワードのタグ(K74)
     let tx = if let Some((kw, space)) = help::keyword_chip(row) {
         draw_keyword_chip(hdc, app, kw, space, w - pad - s(12, d), y, rh, selected)
     } else {
-        let tag = row.tag;
-        let tx = row_tag_left(hdc, app, row, pad, w);
+        let counted = match row.action {
+            Action::Item { source: Source::Processes, index } => app.item_ref(Source::Processes, index).and_then(kill::counted_tag),
+            _ => None,
+        };
+        let tag = counted.as_deref().unwrap_or(row.tag);
+        let tx = row_tag_left(hdc, app, tag, pad, w);
         let mut trc = RECT { left: tx, top: y, right: w - pad - s(12, d), bottom: y + rh };
         draw_text(hdc, app.fonts.tag, tag, if row.warn || confirm { pal().accent_text } else { pal().text_tertiary }, &mut trc, DT_VCENTER | DT_RIGHT);
         tx
@@ -681,9 +688,8 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
     let name_h = text_height(hdc, app.fonts.name);
     let ended = matches!(row.action, Action::Appointment { ended: true, .. });
     let p = pal();
-    let (name, sub, color) = if confirm {
-        let action = app.confirm.as_deref().and_then(SysAction::from_id);
-        (action.map_or("", |a| a.confirm_text()), "Esc to cancel", p.accent_text)
+    let (name, sub, color) = if let Some((name, sub)) = &confirmation {
+        (*name, sub.as_ref(), p.accent_text)
     } else {
         let color = if ended { p.text_tertiary } else if bad { p.danger } else { p.text };
         (row.name.as_str(), row.sub.as_str(), color)
@@ -710,12 +716,25 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
     }
 }
 
-fn row_confirm(app: &App, row: &Row, selected: bool) -> bool {
-    matches!(row.action, Action::Item { .. }) && app.confirm.is_some() && selected && row.tag == "system"
+fn row_confirm<'a>(app: &App, row: &'a Row, selected: bool) -> Option<(&'a str, Cow<'static, str>)> {
+    if !selected {
+        return None;
+    }
+    let target = app.confirm.as_deref()?;
+    let Action::Item { source, index } = row.action else { return None };
+    let item = app.item_ref(source, index)?;
+    if item.target != target {
+        return None;
+    }
+    match source {
+        Source::System => Some((SysAction::from_id(target)?.confirm_text(), "Esc to cancel".into())),
+        Source::Processes => Some((&row.name, kill::confirmation(item)?)),
+        _ => None,
+    }
 }
 
-fn row_tag_left(hdc: HDC, app: &App, row: &Row, pad: i32, w: i32) -> i32 {
-    w - pad - s(12, app.dpi) - text_width(hdc, app.fonts.tag, row.tag)
+fn row_tag_left(hdc: HDC, app: &App, tag: &str, pad: i32, w: i32) -> i32 {
+    w - pad - s(12, app.dpi) - text_width(hdc, app.fonts.tag, tag)
 }
 
 fn row_text_left(pad: i32, dpi: u32) -> i32 {
@@ -774,7 +793,7 @@ fn sub_runs<'a>(app: &App, row: &'a Row) -> Vec<(&'a str, HFONT, u32)> {
 /// 描画と同じ幅で収まるかを調べ, 省略された2行目の上にいるときだけパスを返す.
 pub(super) fn path_tip_at(app: &App, index: usize, x: i32, y: i32) -> Option<(&str, RECT)> {
     let row = app.rows.get(index)?;
-    if row.sub.is_empty() || row_confirm(app, row, index == app.sel && !app.nothing_selected())
+    if row.sub.is_empty() || row_confirm(app, row, index == app.sel && !app.nothing_selected()).is_some()
         || help::keyword_chip(row).is_some()
         || (app.ext.view && app.ext.bands.get(index).is_some_and(|b| !b.is_empty()))
         || !is_path_row(row)
@@ -794,7 +813,7 @@ pub(super) fn path_tip_at(app: &App, index: usize, x: i32, y: i32) -> Option<(&s
             return None;
         }
         let left = row_text_left(pad, d);
-        let right = row_tag_left(hdc, app, row, pad, rc.right) - s(12, d);
+        let right = row_tag_left(hdc, app, row.tag, pad, rc.right) - s(12, d);
         let (_, sub) = row_text_rect(hdc, app, row_y, left, right, text_height(hdc, app.fonts.name));
         let on_sub = x >= sub.left && x < sub.right && y >= sub.top && y < sub.bottom;
         let show = on_sub && match &row.sub_full_path {

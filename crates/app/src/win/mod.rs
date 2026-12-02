@@ -44,7 +44,7 @@ use hikidashi_core::config::{self, Config, KeyAction, KEY_ALT, KEY_CTRL, KEY_SHI
 use hikidashi_core::files::FileTable;
 use hikidashi_core::help;
 use hikidashi_core::hotkey::{Hotkey, State, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
-use hikidashi_core::kill::ExplorerAction;
+use hikidashi_core::kill::{self, ExplorerAction};
 use hikidashi_core::learn::{History, Learn};
 use hikidashi_core::migemo::Dict;
 use hikidashi_core::modering::{self, RingKeyAction, RingKind};
@@ -555,8 +555,12 @@ impl App {
                 files = true;
             }
         }
-        let quick = self.build_rows(query, &[], &[], None);
+        let mut quick = self.build_rows(query, &[], &[], None);
         if files {
+            // 計算の行は, ファイルにも一致がないと分かってから出す.
+            if query.0 == Mode::All {
+                quick.retain(|row| row.icon != router::Icon::Calc);
+            }
             self.log_search_results(&text, query.0, SearchFiles::Waiting, &quick);
             self.pending = Some((self.gen, quick));
             unsafe {
@@ -1513,7 +1517,7 @@ impl App {
             if let Some(i) = hit {
                 self.select(i);
             }
-            self.on_enter(0);
+            self.on_enter(0, false);
         }
     }
 
@@ -1549,6 +1553,8 @@ impl App {
             storage::log("mode ring: could not open");
             return;
         };
+        // モード選択を開いたら, 実行確認を解除する.
+        self.confirm = None;
         if ring.animating() && unsafe { SetTimer(Some(self.hwnd), TIMER_MODE_RING, 16, None) } == 0 {
             ring.finish_animation();
         }
@@ -1674,7 +1680,7 @@ impl App {
                 if alt {
                     mods |= KEY_ALT;
                 }
-                self.on_enter(mods);
+                self.on_enter(mods, repeat);
                 true
             }
             // 入力欄の終わりで→: 操作のメニュー. ←で戻る(K52. Flow Launcherと同じ)
@@ -1702,6 +1708,7 @@ impl App {
                 true
             }
             v if v == VK_ESCAPE.0 => {
+                self.confirm = None;
                 if self.menu.is_some() {
                     self.menu = None;
                     self.layout();
@@ -2586,6 +2593,10 @@ impl App {
     }
 
     fn item(&self, src: Source, index: usize) -> Option<Item> {
+        self.item_ref(src, index).cloned()
+    }
+
+    fn item_ref(&self, src: Source, index: usize) -> Option<&Item> {
         let c = match src {
             Source::Apps => &self.apps,
             Source::Bookmarks => &self.bookmarks,
@@ -2595,7 +2606,7 @@ impl App {
             Source::Commands => &self.commands,
             Source::Folders => &self.folders,
         };
-        c.items.get(index).cloned()
+        c.items.get(index)
     }
 
     /// 行が指すパス(ファイル, フォルダー, アプリのショートカット)
@@ -2721,7 +2732,7 @@ impl App {
     }
 
     /// Enter(修飾キーなし)と, 修飾キーを足したEnter. 修飾キーで何をするかは設定の`[keys]`で決める(2026-11-24)
-    fn on_enter(&mut self, mods: u8) {
+    fn on_enter(&mut self, mods: u8, repeat: bool) {
         let _d = diag::doing("Enter (open)");
         if let Some(m) = self.menu.take() {
             if let Some(mi) = m.items.get(m.sel).cloned() {
@@ -2778,6 +2789,10 @@ impl App {
             Some(KeyAction::Admin) | None => {}
         }
         let admin = action == Some(KeyAction::Admin);
+        // Enterを押し続けても, 確かめを通らないようにする.
+        if repeat && self.confirm.is_some() {
+            return;
+        }
         self.wait_pending();
         if !self.wait_ext() {
             return;
@@ -2835,6 +2850,20 @@ impl App {
             }
             return;
         }
+        if let Some(it) = item.as_ref() {
+            if self.confirm.as_deref() != Some(it.target.as_str()) && kill::confirmation(it).is_some() {
+                self.confirm = Some(it.target.clone());
+                let exe = it.keys.first().unwrap_or(&it.name);
+                let count = it.data;
+                let unit = if count == 1 { "process" } else { "processes" };
+                storage::log(&format!("kill: confirm {exe} {count} {unit}"));
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return;
+            }
+        }
+        self.confirm = None;
         log_pick(self);
         let cfg = self.config.clone();
         match action {
