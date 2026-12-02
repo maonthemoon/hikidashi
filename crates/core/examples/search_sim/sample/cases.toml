@@ -33,12 +33,13 @@ expect = [{ rank = 1, name = "見積.xlsx" }, { absent = "見積.txt" }]
 
 [[case]]
 id = "folder-alias"
-spec = "K71"
+spec = "K71, K107"
 input = "b0"
 expect = [
-    { rank = 1, name = "PAC_tools", path = 'D:\work\PAC_tools' },
-    { tag = "folder", name = "PAC_tools" },
-    { unique = "PAC_tools" },
+    { rank = 1, name = "b0_pac", path = 'D:\work\PAC_tools' },
+    { tag = "folder", name = "b0_pac" },
+    { unique = "b0_pac" },
+    { absent = "PAC_tools" },
 ]
 
 [[case]]

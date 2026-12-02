@@ -8,8 +8,8 @@ use crate::fuzzy::lower_str;
 use crate::router::{Action, Icon, Row, MAX_ROWS};
 use serde::{Deserialize, Serialize};
 
-/// 何も打っていないときに出す範囲と, Outlookから読む範囲(今日の前後の日数)
-const LIST_DAYS: i64 = 7;
+/// 何も打っていないときに出す過去の日数と, Outlookから読む前後の日数
+const LIST_PAST_DAYS: i64 = 7;
 const READ_DAYS: i64 = 14;
 /// 読む件数の上限
 pub const MAX_EVENTS: usize = 500;
@@ -85,9 +85,9 @@ pub fn from_ole_date(d: f64) -> i64 {
     ((d - 25_569.0) * DAY as f64).round() as i64
 }
 
-fn window(now: u64, tz: i64, days: i64) -> (i64, i64) {
+fn window(now: u64, tz: i64, past_days: i64) -> (i64, i64) {
     let today = day_of(local_now(now, tz));
-    ((today - days) * DAY, (today + days + 1) * DAY)
+    ((today - past_days) * DAY, (today + READ_DAYS + 1) * DAY)
 }
 
 /// 読む範囲(現地の秒): 今日の14日前の0時から15日後の0時まで
@@ -197,13 +197,13 @@ fn sort(v: &mut [&Event]) {
     v.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.subject.cmp(&b.subject)));
 }
 
-/// 絞り込み. 何も打っていなければ, 今日の前後7日にかかる予定.
+/// 絞り込み. 何も打っていなければ, 7日前から14日後までにかかる予定.
 /// 語を打ったら, 件名と場所に語が全部含まれるもの(大文字小文字と全角半角の英数字は区別しない)を, 読んだ範囲から全部(終わったものも含む).
 /// どちらも始まる順に最大`MAX_ROWS`件.
 pub fn filter<'a>(events: &'a [Event], query: &str, now: u64, tz: i64) -> Vec<&'a Event> {
     let words: Vec<String> = query.split_whitespace().map(lower_str).collect();
     let (from, to) = if words.is_empty() {
-        window(now, tz, LIST_DAYS)
+        window(now, tz, LIST_PAST_DAYS)
     } else {
         read_window(now, tz)
     };
@@ -238,7 +238,7 @@ fn note_row(name: &str, sub: &str, warn: bool) -> Row {
 pub fn rows(events: &[Event], query: &str, now: u64, tz: i64) -> Vec<Row> {
     let v = filter(events, query, now, tz);
     if v.is_empty() && query.trim().is_empty() {
-        return vec![note_row("No appointments in the past 7 days or the next 7 days", "", false)];
+        return vec![note_row("No appointments in the past 7 days or the next 14 days", "", false)];
     }
     let now_local = local_now(now, tz);
     v.into_iter()
@@ -357,8 +357,10 @@ mod tests {
     #[test]
     fn list_includes_ended_and_overlapping_appointments() {
         let events = vec![
-            ev("last minute", "", WED + 8 * DAY - 60, 30),
-            ev("too late", "", WED + 8 * DAY, 30),
+            ev("last minute", "", WED + 15 * DAY - 60, 30),
+            ev("too late", "", WED + 15 * DAY, 30),
+            ev("8 days ago", "", WED - 8 * DAY, 30),
+            ev("in 10 days", "", WED + 10 * DAY, 30),
             ev("too early", "", WED - 7 * DAY - 120, 1),
             ev("ends at the boundary", "", WED - 7 * DAY - 60, 1),
             ev("starts earlier", "", WED - 7 * DAY - 60, 2),
@@ -367,9 +369,9 @@ mod tests {
             ev("now", "", WED + 13 * H, 60),
         ];
         let names: Vec<&str> = filter(&events, "", WED_NOW, JST).iter().map(|e| e.subject.as_str()).collect();
-        assert_eq!(names, ["starts earlier", "instant at the boundary", "ended", "now", "last minute"]);
+        assert_eq!(names, ["starts earlier", "instant at the boundary", "ended", "now", "in 10 days", "last minute"]);
         let r = rows(&events, "  ", WED_NOW, JST);
-        assert_eq!(r.len(), 5);
+        assert_eq!(r.len(), 6);
         assert!(matches!(r[2].action, Action::Appointment { ended: true, .. }));
         assert_eq!(r[3].name, "13:00 now");
         assert_eq!(r[3].tag, "Outlook");
@@ -483,7 +485,7 @@ mod tests {
     fn empty_and_status_rows() {
         let r = rows(&[], "", now(), JST);
         assert_eq!(r.len(), 1);
-        assert_eq!(r[0].name, "No appointments in the past 7 days or the next 7 days");
+        assert_eq!(r[0].name, "No appointments in the past 7 days or the next 14 days");
         assert_eq!(r[0].action, Action::Copy(String::new()));
         assert_eq!(reading_row().name, "Reading Outlook…");
         let e = error_row("Outlook is not installed");

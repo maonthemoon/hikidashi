@@ -1,6 +1,6 @@
 //! 結果の保存(`snap `). 計算, 拡張, スクリプトの結果を, そのときの入力と見えていた行ごと残す.
 //! `%APPDATA%\Hikidashi\snapshots.json`に置く. 読み書きは画面の側(アプリ)が行い,
-//! ここはデータの型, JSON, 足す・消す・置き換え, 一覧の行だけ.
+//! ここはデータの型, JSON, 足す・消す・置き換え, 一覧の行と保存時の案内.
 
 use crate::clip::ago;
 use crate::router::{Action, Icon, Row, MAX_ROWS};
@@ -102,6 +102,19 @@ impl Snapshots {
     }
 }
 
+/// 保存した最初の結果と, 残りの行数を下の帯に出す. `prefix`は入力の先頭に付けたモードの印.
+pub fn saved_message(input: &str, prefix: Option<&str>, rows: &[SnapRow]) -> Option<String> {
+    let (first, rest) = rows.split_first()?;
+    let text = prefix.and_then(|p| input.strip_prefix(p)?.strip_prefix(' ')).unwrap_or(input);
+    let mut message = format!("Saved: {text} → {}", first.name);
+    match rest.len() {
+        0 => (),
+        1 => message.push_str(" (+1 row)"),
+        n => message.push_str(&format!(" (+{n} rows)")),
+    }
+    Some(message)
+}
+
 fn clip_name(s: &str) -> String {
     let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let mut chars = line.chars();
@@ -199,6 +212,16 @@ mod tests {
 
     fn r(n: &str) -> Vec<SnapRow> {
         vec![SnapRow { name: n.into(), sub: "s".into(), copy: format!("c{n}") }]
+    }
+
+    #[test]
+    fn saved_message_uses_the_first_row_and_counts_the_rest() {
+        let rows: Vec<_> = ["13.98 dB", "second", "third", "fourth"].into_iter().flat_map(r).collect();
+        assert_eq!(saved_message("= vswr 1.5", Some("="), &rows).as_deref(), Some("Saved: vswr 1.5 → 13.98 dB (+3 rows)"));
+        assert_eq!(saved_message("= 1+2", Some("="), &r("3")).as_deref(), Some("Saved: 1+2 → 3"));
+        assert_eq!(saved_message("math vswr 1.5", Some("math"), &rows[..2]).as_deref(), Some("Saved: vswr 1.5 → 13.98 dB (+1 row)"));
+        assert_eq!(saved_message("script arg", None, &r("output")).as_deref(), Some("Saved: script arg → output"));
+        assert_eq!(saved_message("= 1+2", Some("="), &[]), None);
     }
 
     #[test]

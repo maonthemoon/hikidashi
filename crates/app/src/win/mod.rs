@@ -32,7 +32,7 @@ mod winlist;
 use hikidashi_core::builtin::{self, SysAction};
 use hikidashi_core::calendar;
 use hikidashi_core::clip::{ClipHistory, ClipKind};
-use hikidashi_core::snapshot::{SnapRow, Snapshots};
+use hikidashi_core::snapshot::{self, SnapRow, Snapshots};
 use hikidashi_core::scripts::{self as cscripts, RunOutcome, Script};
 use hikidashi_core::selection::{self as csel, Picked};
 use hikidashi_core::catalog::{Catalog, Item, Kind};
@@ -811,7 +811,8 @@ impl App {
             return None;
         }
         let has_results = self.rows.iter().any(|row| !matches!(&row.action, Action::Copy(s) if s.is_empty()));
-        let hints = help::shortcut_hints(self.mode, &self.edit_text(), has_results, &KEYS);
+        let selected = self.rows.get(self.sel).map(|row| &row.action);
+        let hints = help::shortcut_hints(self.mode, &self.edit_text(), has_results, selected, &KEYS);
         (!hints.is_empty()).then_some(StatusText::Shortcuts(hints))
     }
 
@@ -3027,7 +3028,7 @@ impl App {
         }
         if let MenuAct::SnapDelete(input) = act {
             self.snaps.remove(input);
-            storage::save_snapshots(&self.snaps);
+            let _ = storage::save_snapshots(&self.snaps);
             self.refresh();
             return;
         }
@@ -3493,11 +3494,20 @@ impl App {
             })
             .collect();
         let input = self.input();
-        if !self.snaps.add(&input, kind, rows, util::now_secs()) {
+        let prefix = (self.mode != Mode::All).then(|| self.mode.prefix(&self.config.prefix));
+        let Some(message) = snapshot::saved_message(&input, prefix, &rows) else { return };
+        let row_count = rows.len();
+        let mut snaps = self.snaps.clone();
+        if !snaps.add(&input, kind, rows, util::now_secs()) {
             return;
         }
-        storage::save_snapshots(&self.snaps);
-        self.message = Some((format!("Saved: {input}"), false));
+        if let Err(err) = storage::save_snapshots(&snaps) {
+            self.fail(format!("Could not save results: {err}"));
+            return;
+        }
+        self.snaps = snaps;
+        storage::log(&format!("snapshot: saved \"{input}\" ({row_count} rows)"));
+        self.message = Some((message, false));
         self.layout();
     }
 

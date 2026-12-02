@@ -9,7 +9,7 @@ fn sample_has_only_the_intentional_failure() {
     let report = sim::run(Path::new(SAMPLE), None, Some("folder-alias"), &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
     assert_eq!(report, Report { ok: 12, ng: 0, known_ng: 1 }, "{out}");
-    assert!(out.contains("OK folder-alias\n  spec: K71\n  #1 folder \"PAC_tools\""), "{out}");
+    assert!(out.contains("OK folder-alias\n  spec: K71, K107\n  #1 folder \"b0_pac\""), "{out}");
     assert!(out.ends_with("OK 12 / NG 0 / known NG 1\n"), "{out}");
 }
 

@@ -295,7 +295,7 @@ pub enum KeyAction {
 pub struct Command {
     /// 打つ名前(例: `jira`)
     pub name: String,
-    /// 一覧に出す名前. 省略すると`name`
+    /// エイリアスの補足名. 続きの文字を打った行では2行目に出す. 省略するとその行の2行目は`name`
     #[serde(default)]
     pub title: Option<String>,
     /// URLのひな形. `{q}`に名前の後ろの文字が入る(例: `jira ABC-123`). `{q}`は続きが必須, `{q?}`は空でもよい(K92)
@@ -322,6 +322,14 @@ pub enum CommandKind {
 }
 
 impl Command {
+    /// 一覧の2行目に出す補足名と開く対象
+    pub(crate) fn display_target(&self, target: &str) -> String {
+        match self.title.as_deref().filter(|t| !t.is_empty()) {
+            Some(title) => format!("{title} · {target}"),
+            None => target.to_string(),
+        }
+    }
+
     /// 中身のある欄の種類と値. どれもなければ`None`
     pub fn target(&self) -> Option<(CommandKind, &str)> {
         [(CommandKind::Url, &self.url), (CommandKind::Run, &self.run), (CommandKind::File, &self.file), (CommandKind::Folder, &self.folder)]

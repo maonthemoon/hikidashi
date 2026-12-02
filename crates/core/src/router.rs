@@ -501,8 +501,7 @@ fn path_like_row(full: String, kind: PathKind) -> Row {
     }
 }
 
-/// 自作コマンドの一覧(H2). 名前で探せるようにする.
-/// ファイルとフォルダーのエイリアス(K71)は, ファイルとフォルダーの行にする(名前は付けた名前か, なければファイル名).
+/// 自作コマンドの検索用の一覧(H2). 登録した語に加え, `title`やファイル名でも探せるようにする.
 pub fn command_items(cfg: &Config) -> Vec<Item> {
     cfg.command
         .iter()
@@ -1054,10 +1053,12 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
     for &s in sources {
         let cat = ctx.sources.get(s);
         for (h, learned) in cat.search_with_learning(prep, MAX_ROWS, |_| true, learn) {
-            let row = item_row(s, &cat.items[h.index], &h, learned, text_trim);
+            let item = &cat.items[h.index];
+            let row = item_row(s, item, &h, learned, text_trim);
+            let command = if s == Source::Commands { ctx.config.command.get(h.index).map(|c| (c, item.target.as_str())) } else { None };
             // 空白を含む名前でも, コマンド全体に一致したらそのままの一致として扱う.
             let tier = if row.parts.exact > 0 { MatchTier::Direct } else { h.tier };
-            ranked.push((match_rank(tier, row.score, learned), row));
+            ranked.push((match_rank(tier, row.score, learned), row, command));
         }
     }
     // `file_scope`で選んだ索引の検索結果を画面の側から受け取る.
@@ -1065,7 +1066,7 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
         // アプリとして出したショートカット(デスクトップのものなど. K30)は, ファイルの行には出さない
         let app_paths: std::collections::HashSet<String> = ranked
             .iter()
-            .map(|(_, row)| row)
+            .map(|(_, row, _)| row)
             .filter(|r| r.tag == "app")
             .filter_map(|r| if let Icon::Path(p) = &r.icon { Some(p.to_lowercase()) } else { None })
             .collect();
@@ -1097,14 +1098,25 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
                 score: parts.total(),
                 parts,
             };
-            ranked.push((match_rank(h.tier, row.score, h.learn), row));
+            ranked.push((match_rank(h.tier, row.score, h.learn), row, None));
         }
     }
-    ranked.sort_by(|(a, a_row), (b, b_row)| b.cmp(a).then_with(|| a_row.name.len().cmp(&b_row.name.len())));
+    ranked.sort_by(|(a, a_row, _), (b, b_row, _)| b.cmp(a).then_with(|| a_row.name.len().cmp(&b_row.name.len())));
     // 同じものが2回出ないようにする(アプリの一覧とファイルの索引の両方にあるなど)
     let mut seen = std::collections::HashSet::new();
-    let mut rows: Vec<_> = ranked.into_iter().map(|(_, row)| row)
-        .filter(|r| r.learn_key.as_ref().map_or(true, |k| seen.insert(k.clone())))
+    let mut rows: Vec<_> = ranked.into_iter()
+        .filter(|(_, row, _)| row.learn_key.as_ref().map_or(true, |k| seen.insert(k.clone())))
+        .map(|(_, mut row, command)| {
+            // 検索用の名前での並びを保って, 表示は登録した語にする(K107).
+            if let Some((c, target)) = command {
+                if row.name != c.name {
+                    row.name.clone_from(&c.name);
+                    row.positions.clear();
+                }
+                row.sub = c.display_target(target);
+            }
+            row
+        })
         .collect();
 
     if mode == Mode::All {
@@ -1212,8 +1224,9 @@ mod tests {
 
     fn world() -> World {
         let cfg = Config::parse("[alias]\nppt = \"PowerPoint\"\n[[command]]\nname = \"jira\"\nurl = \"https://jira.example.com/browse/{q}\"\n[[command]]\nname = \"dot\"\ntitle = \"Open dotfile\"\nrun = 'code C:\\dot'\n").unwrap();
+        let powerpoint = r"C:\ProgramData\Start Menu\PowerPoint.lnk";
         let mut apps = vec![
-            Item::new(Kind::App, "PowerPoint", "", r"C:\ProgramData\Start Menu\PowerPoint.lnk").with_keys(&["powerpnt"]),
+            Item::new(Kind::App, "PowerPoint", powerpoint, powerpoint).with_keys(&["powerpnt"]),
             Item::new(Kind::App, "Notepad", "", r"C:\Start Menu\Notepad.lnk").with_keys(&["notepad"]),
         ];
         apply_aliases(&mut apps, &cfg.alias);
@@ -1897,7 +1910,7 @@ mod tests {
         assert_eq!(rows[0].tag, "app");
         let (_, rows) = run(&w, "ppt");
         assert_eq!(rows[0].name, "PowerPoint");
-        assert_eq!(rows[0].sub, "ppt");
+        assert_eq!(rows[0].sub, r"ppt · C:\ProgramData\Start Menu\PowerPoint.lnk");
         let (_, rows) = run(&w, "prop");
         assert_eq!(rows[0].name, "proposal.docx");
         assert_eq!(rows[0].tag, "file");
@@ -1987,10 +2000,14 @@ mod tests {
     fn commands_and_chatgpt() {
         let w = world();
         let (_, rows) = run(&w, "jira ABC-123");
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("ABC-123", "jira"));
         assert_eq!(rows[0].action, Action::OpenUrl("https://jira.example.com/browse/ABC-123".into()));
-        let (_, rows) = run(&w, "dot");
-        assert_eq!(rows[0].name, "Open dotfile");
-        assert_eq!(rows[0].tag, "run");
+        for query in ["dot", "Open dotfile"] {
+            let (_, rows) = run(&w, query);
+            assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("dot", r"Open dotfile · code C:\dot"));
+            assert_eq!(rows[0].tag, "run");
+            assert_eq!(rows[0].action, Action::Item { source: Source::Commands, index: 1 });
+        }
         let (_, rows) = run(&w, "how to rename a branch");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tag, "ChatGPT");
@@ -2000,16 +2017,25 @@ mod tests {
     #[test]
     fn file_and_folder_aliases() {
         let mut w = world();
-        let cfg = Config::parse("[[command]]\nname = 'mitsumori'\nfile = 'C:\\work\\見積.xlsx'\n[[command]]\nname = 'anken'\ntitle = '案件'\nfolder = 'D:\\案件\\'\n").unwrap();
+        let cfg = Config::parse(concat!(
+            "[[command]]\nname = 'mitsumori'\nfile = 'C:\\work\\見積.xlsx'\n",
+            "[[command]]\nname = 'anken'\ntitle = '案件'\nfolder = 'D:\\案件\\'\n",
+            "[[command]]\nname = 'proj'\nfolder = 'D:\\project\\hikidashi'\n",
+        )).unwrap();
         w.cfg.command.extend(cfg.command);
         w.cmds = Catalog::new(command_items(&w.cfg));
         let (_, rows) = run(&w, "mitsumori");
-        assert_eq!((rows[0].name.as_str(), rows[0].tag), ("見積.xlsx", "file"));
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str(), rows[0].tag), ("mitsumori", r"C:\work\見積.xlsx", "file"));
         assert_eq!(rows[0].action, Action::Path(r"C:\work\見積.xlsx".into()));
         assert_eq!(rows[0].icon, Icon::Path(r"C:\work\見積.xlsx".into()));
-        let (_, rows) = run(&w, "anken");
-        assert_eq!((rows[0].name.as_str(), rows[0].tag), ("案件", "folder"));
-        assert_eq!(rows[0].action, Action::Path(r"D:\案件\".into()));
+        for query in ["anken", "案件"] {
+            let (_, rows) = run(&w, query);
+            assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str(), rows[0].tag), ("anken", r"案件 · D:\案件\", "folder"));
+            assert_eq!(rows[0].action, Action::Path(r"D:\案件\".into()));
+        }
+        let (_, rows) = run(&w, "proj");
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str(), rows[0].tag), ("proj", r"D:\project\hikidashi", "folder"));
+        assert_eq!(rows[0].action, Action::Path(r"D:\project\hikidashi".into()));
         // 名前の後ろに文字があっても, コマンドの行にはしない
         let (_, rows) = run(&w, "mitsumori 2026");
         assert!(rows.iter().all(|r| !matches!(r.action, Action::Run(_))));
@@ -2134,11 +2160,12 @@ mod tests {
         // K91: `alias`で登録したエイリアスが先頭に並び, その下にふつうの結果. 続けた語ではエイリアスだけを絞る
         for q in ["alias", "aliases", "エイリアス", "eiriasu"] {
             let (_, rows) = run(&w, q);
-            assert_eq!(names(&rows[..3]), ["ppt → PowerPoint", "jira", "Open dotfile"], "{q}");
+            assert_eq!(names(&rows[..3]), ["ppt → PowerPoint", "jira", "dot"], "{q}");
             assert!(rows[..3].iter().all(|r| r.tag == "alias"));
         }
         let (_, rows) = run(&w, "alias dot");
-        assert_eq!(names(&rows), ["Open dotfile"]);
+        assert_eq!(names(&rows), ["dot"]);
+        assert_eq!(rows[0].sub, r"Open dotfile · code C:\dot");
         let (_, rows) = run(&w, "alias ppt");
         assert_eq!(names(&rows), ["ppt → PowerPoint"]);
         let Action::Alias { query: false, then, .. } = &rows[0].action else { panic!("{:?}", rows[0].action) };
@@ -2237,7 +2264,7 @@ mod tests {
 
         let (_, rows) = run(&w, "dot");
         let row = &rows[0];
-        assert_eq!(row.name, "Open dotfile");
+        assert_eq!(row.name, "dot");
         let ScoreParts { matched, kind, exact, learn } = row.parts;
         assert!(matched > 0);
         assert_eq!(kind, 2);

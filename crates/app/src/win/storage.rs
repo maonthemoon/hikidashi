@@ -198,8 +198,8 @@ pub fn load_snapshots() -> hikidashi_core::snapshot::Snapshots {
     s
 }
 
-pub fn save_snapshots(s: &hikidashi_core::snapshot::Snapshots) {
-    write("snapshots.json", &s.to_json());
+pub fn save_snapshots(s: &hikidashi_core::snapshot::Snapshots) -> std::io::Result<()> {
+    write_atomic("snapshots.json", s.to_json().as_bytes())
 }
 
 /// 動いている場所(`%LOCALAPPDATA%\Hikidashi`). リポジトリの`bin\Hikidashi.exe`を

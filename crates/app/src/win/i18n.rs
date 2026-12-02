@@ -115,7 +115,8 @@ const PAIRS: &[(&str, &str)] = &[
     ("Clipboard history", "クリップボードの履歴"),
     ("Calculator", "計算"),
     ("Saved results", "保存した結果"),
-    ("Saved: {}", "保存しました: {0}"),
+    ("Saved: {}", "保存済み: {0}"),
+    ("Could not save results: {}", "結果を保存できませんでした: {0}"),
     ("Calendar", "予定"),
     ("Nothing here yet", "まだありません"),
     // 全般
@@ -306,7 +307,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("Could not read the calendar", "予定表を読めません"),
     ("Could not open the appointment", "予定を開けません"),
     ("Cannot open the appointment in Outlook: {}", "Outlookで予定を開けません: {0}"),
-    ("No appointments in the past 7 days or the next 7 days", "今日の前後7日間に予定はありません"),
+    ("No appointments in the past 7 days or the next 14 days", "7日前から14日後までに予定はありません"),
     ("Open in Outlook", "Outlookで開く"),
     ("Today", "今日"),
     ("Yesterday", "昨日"),

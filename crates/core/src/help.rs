@@ -84,12 +84,19 @@ pub struct SearchKeys<'a> {
 }
 
 /// キーと説明を表示順に返す. 割り当てのない項目は出さない.
-pub fn shortcut_hints<'a>(mode: Mode, text: &str, has_results: bool, keys: &SearchKeys<'a>) -> Vec<(&'a str, &'static str)> {
+pub fn shortcut_hints<'a>(
+    mode: Mode, text: &str, has_results: bool, selected: Option<&Action>, keys: &SearchKeys<'a>,
+) -> Vec<(&'a str, &'static str)> {
+    let enter = match selected {
+        Some(Action::ChatGpt(_)) => "Ask ChatGPT",
+        Some(Action::Copy(_)) => "Copy",
+        _ => "Open",
+    };
     let hints: &[(_, _)] = match mode {
         Mode::All if text.is_empty() => &[(keys.help, "Help"), (keys.history, "History")],
         Mode::All if filter_words(mode, text).is_some() => &[],
         Mode::All | Mode::App | Mode::File | Mode::Bookmark | Mode::Wsl | Mode::Box if has_results => {
-            &[(keys.enter, "Open"), (keys.actions, "Actions"), (keys.complete, "Complete")]
+            &[(keys.enter, enter), (keys.actions, "Actions"), (keys.complete, "Complete")]
         }
         Mode::Calc => &[(keys.enter, "Copy"), (keys.save, "Save")],
         Mode::Kill => &[(keys.enter, "End")],
@@ -284,7 +291,6 @@ fn alias_entries(cfg: &Config, src: &HelpSources) -> Vec<Entry> {
         out.push(e);
     }
     for (i, c) in cfg.command.iter().enumerate() {
-        let title = c.title.as_deref().unwrap_or(&c.name);
         let what = c.target().map(|(_, w)| w).unwrap_or("");
         // `{q}`は続きを待ち, `{q?}`は名前だけでも開く(K92)
         let query = c.requires_query();
@@ -295,7 +301,7 @@ fn alias_entries(cfg: &Config, src: &HelpSources) -> Vec<Entry> {
             }
             None => (Action::Fill(format!("{} ", c.name)), None),
         };
-        let mut e = Entry::new(title, what, "alias", command_icon(c), Action::Alias { keyword: c.name.clone(), query, space: c.takes_query(), then: Box::new(then) }, &c.name);
+        let mut e = Entry::new(&c.name, &c.display_target(what), "alias", command_icon(c), Action::Alias { keyword: c.name.clone(), query, space: c.takes_query(), then: Box::new(then) }, &c.name);
         e.row.learn_key = learn;
         out.push(e);
     }
@@ -320,9 +326,8 @@ pub fn rows(cfg: &Config, src: &HelpSources, plugins: Vec<Entry>, words: &str) -
     let mut entries = keyword_entries(cfg);
     entries.extend(key_entries(cfg));
     for c in &cfg.command {
-        let title = c.title.as_deref().unwrap_or(&c.name);
         let (_, what) = c.target().unwrap_or((crate::config::CommandKind::Run, ""));
-        let mut entry = help_row(&c.name, title, what, "command");
+        let mut entry = help_row(&c.name, &c.name, &c.display_target(what), "command");
         if !c.takes_query() {
             // `{q}`がなければ名前だけで使うので, 空白を足さずに入れる(K85)
             entry.row.action = Action::Fill(c.name.clone());
@@ -405,7 +410,8 @@ mod tests {
     #[test]
     fn search_shortcuts_follow_mode_input_and_results() {
         let keys = SearchKeys { help: "?", history: "↑", enter: "Enter", actions: "→", complete: "Tab", save: "Ctrl+S" };
-        let hint = |mode, text, rows| shortcut_hints(mode, text, rows, &keys);
+        let open = Action::Path(r"C:\note.txt".into());
+        let hint = |mode, text, rows: bool| shortcut_hints(mode, text, rows, rows.then_some(&open), &keys);
         use Mode::*;
         assert_eq!(hint(All, "", false), [("?", "Help"), ("↑", "History")]);
         assert_eq!(hint(All, "", true), [("?", "Help"), ("↑", "History")]);
@@ -423,12 +429,25 @@ mod tests {
     }
 
     #[test]
+    fn search_shortcuts_describe_the_selected_action() {
+        let keys = SearchKeys { help: "?", history: "↑", enter: "Enter", actions: "→", complete: "Tab", save: "Ctrl+S" };
+        for (action, description) in [
+            (Action::ChatGpt("zzqqxx".into()), "Ask ChatGPT"),
+            (Action::Copy("Files: 42".into()), "Copy"),
+            (Action::Path(r"C:\note.txt".into()), "Open"),
+        ] {
+            assert_eq!(shortcut_hints(Mode::All, "query", true, Some(&action), &keys),
+                [("Enter", description), ("→", "Actions"), ("Tab", "Complete")]);
+        }
+    }
+
+    #[test]
     fn search_shortcuts_omit_unassigned_keys() {
         let keys = SearchKeys { help: "", history: "↑", enter: "", actions: " ", complete: "Tab", save: "" };
-        assert_eq!(shortcut_hints(Mode::All, "", false, &keys), [("↑", "History")]);
-        assert_eq!(shortcut_hints(Mode::File, "note", true, &keys), [("Tab", "Complete")]);
-        assert!(shortcut_hints(Mode::Calc, "2", true, &keys).is_empty());
-        assert!(shortcut_hints(Mode::Kill, "", true, &keys).is_empty());
+        assert_eq!(shortcut_hints(Mode::All, "", false, None, &keys), [("↑", "History")]);
+        assert_eq!(shortcut_hints(Mode::File, "note", true, None, &keys), [("Tab", "Complete")]);
+        assert!(shortcut_hints(Mode::Calc, "2", true, None, &keys).is_empty());
+        assert!(shortcut_hints(Mode::Kill, "", true, None, &keys).is_empty());
     }
 
     #[test]
@@ -439,8 +458,16 @@ mod tests {
         let sys = Catalog::new(vec![]);
         let src = HelpSources { system: &sys, apps: &apps, commands: &cmds };
         let all = rows(&cfg, &src, vec![], "alias");
-        assert_eq!(names(&all), ["ppt → PowerPoint", "xx → Missing", "Open an issue", "mitsumori"]);
+        assert_eq!(names(&all), ["ppt → PowerPoint", "xx → Missing", "tracker", "mitsumori"]);
+        assert_eq!(all[0].sub, "App alias");
+        assert_eq!(all[2].sub, "Open an issue · https://tracker.example.com/{q}");
+        assert_eq!(all[3].sub, r"C:\m.xlsx");
         assert!(all.iter().all(|r| r.tag == "alias"));
+        assert_eq!(rows(&cfg, &src, vec![], "alias open an issue"), all[2..3]);
+        let help = rows(&cfg, &src, vec![], "open an issue");
+        assert_eq!(names(&help), ["tracker"]);
+        assert_eq!(help[0].sub, all[2].sub);
+        assert_eq!(help[0].tag, "command");
         // アプリの別名: Enterでそのアプリ. 見つからなければ語を入れるだけ
         let Action::Alias { query: false, then, .. } = &all[0].action else { panic!("{:?}", all[0].action) };
         assert_eq!(**then, Action::Item { source: Source::Apps, index: 0 });
