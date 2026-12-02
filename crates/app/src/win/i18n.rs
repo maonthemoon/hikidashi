@@ -82,6 +82,24 @@ fn table() -> &'static Table {
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::table;
+
+    #[test]
+    fn search_folder_settings_have_japanese_labels_and_hints() {
+        let (exact, _) = table();
+        for (en, ja) in [
+            ("Files and folders to search", "探すファイルとフォルダー"),
+            ("Names of files and folders here are searched.", "ここにあるファイルとフォルダーの名前を探します."),
+            ("Folders with apps", "アプリのあるフォルダー"),
+            (".exe files and shortcuts here are shown as apps, in addition to the Start menu.", "ここにある.exeとショートカットを, スタートメニューのアプリと一緒にアプリとして出します."),
+        ] {
+            assert_eq!(exact.get(en), Some(&ja), "{en}");
+        }
+    }
+}
+
 const PAIRS: &[(&str, &str)] = &[
     // 区分と見出し
     ("General", "全般"),
@@ -139,7 +157,10 @@ const PAIRS: &[(&str, &str)] = &[
     ("Show recent items", "最近使ったものを表示"),
     ("When the box is empty", "入力欄が空のときに出します"),
     ("Keeps copied text and files in memory only", "コピーした文字とファイルを, メモリの中だけに残します"),
-    ("Folders to search", "検索するフォルダー"),
+    ("Files and folders to search", "探すファイルとフォルダー"),
+    ("Names of files and folders here are searched.", "ここにあるファイルとフォルダーの名前を探します."),
+    ("Folders with apps", "アプリのあるフォルダー"),
+    (".exe files and shortcuts here are shown as apps, in addition to the Start menu.", "ここにある.exeとショートカットを, スタートメニューのアプリと一緒にアプリとして出します."),
     ("Box and your WSL home are found automatically, and searched with their keywords.", "BoxとWSLのホームは自動で見つけ, キーワードを打ったときだけ検索します."),
     ("Excluded folders", "除外するフォルダー"),
     ("Everything inside them is excluded too.", "中のフォルダーとファイルも除外します."),
@@ -151,8 +172,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("Restore defaults", "初期値に戻す"),
     ("Browse…", "参照"),
     // アプリ
-    ("Folders with apps", "アプリを探すフォルダー"),
-    (".exe files here are listed as apps.", "ここにある.exeをアプリとして出します."),
     ("Open in another app", "別のアプリで開く"),
     ("Shown as \"Open in …\" in the actions menu. Apps that are not installed are not shown.", "操作メニューの「Open in …」に出ます. 入っていないアプリは出ません."),
     ("Name", "名前"),

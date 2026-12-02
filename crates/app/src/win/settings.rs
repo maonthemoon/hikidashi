@@ -1217,8 +1217,11 @@ fn build(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE, a: OpenArgs, 
         p.check(ID_RECENT, "Show recent items", "When the box is empty", c.search.recent);
         p.check(ID_CLIPHIST, "Clipboard history", "Keeps copied text and files in memory only", c.search.clipboard_history);
         p.end_card();
-        p.group("Folders to search", "Box and your WSL home are found automatically, and searched with their keywords.");
+        p.group("Files and folders to search", "Names of files and folders here are searched.");
         p.list(ID_ROOTS, &c.files.roots, &[], &[], 3, vec![Bar::Button(ID_ROOTS_ADD, "Add"), Bar::Button(ID_ROOTS_DEL, "Remove")]);
+        p.group("Folders with apps", ".exe files and shortcuts here are shown as apps, in addition to the Start menu.");
+        p.list(ID_APPDIRS, &c.apps.extra_dirs, &[], &[], 3, vec![Bar::Button(ID_APPDIRS_ADD, "Add"), Bar::Button(ID_APPDIRS_DEL, "Remove")]);
+        p.group("", "Box and your WSL home are found automatically, and searched with their keywords.");
         p.group("Excluded folders", "Everything inside them is excluded too.");
         p.list(ID_SKIP, &c.files.skip_dirs, &[], &[], 3, vec![Bar::Button(ID_SKIP_ADD, "Add"), Bar::Button(ID_SKIP_DEL, "Remove")]);
         p.group("Excluded names", "Names to exclude anywhere, also in WSL. * matches anything.");
@@ -1230,8 +1233,6 @@ fn build(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE, a: OpenArgs, 
     {
         let mut p = Page::new(&mut m, PAD, TOP, BODY_W);
         p.title("Apps");
-        p.group("Folders with apps", ".exe files here are listed as apps.");
-        p.list(ID_APPDIRS, &c.apps.extra_dirs, &[], &[], 3, vec![Bar::Button(ID_APPDIRS_ADD, "Add"), Bar::Button(ID_APPDIRS_DEL, "Remove")]);
         p.group("Open in another app", "Shown as \"Open in …\" in the actions menu. Apps that are not installed are not shown.");
         let bar = vec![Bar::Button(ID_OW_ADD, "Add"), Bar::Button(ID_OW_EDIT, "Edit"), Bar::Button(ID_OW_DEL, "Remove")];
         p.list(ID_OPENWITH, &open_with_rows(c), &[180], &["Name", "App"], 4, bar);
