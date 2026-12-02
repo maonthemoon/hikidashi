@@ -15,6 +15,7 @@ use windows::Win32::System::Com::{
     DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO,
 };
 use windows::Win32::System::Ole::DISPID_PROPERTYPUT;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
 use windows::Win32::System::Variant::{VariantChangeType, VariantClear, VAR_CHANGE_FLAGS, VARENUM, VARIANT, VT_BOOL, VT_BSTR, VT_DATE, VT_DISPATCH, VT_I4};
@@ -186,9 +187,22 @@ fn fail(reason: &'static str) -> impl FnOnce(String) -> Fail {
     move |detail| Fail { reason, detail }
 }
 
+/// OutlookのCOM登録を調べる. 未登録のProgIDをCLSIDFromProgIDに渡すと, 古い形式の登録が作られる.
+fn registered_class() -> Result<GUID, Fail> {
+    let missing = |e| Fail { reason: "Outlook is not installed", detail: format!("CLSIDFromProgID: {}", err_text(&e)) };
+    let mut size = 0;
+    unsafe { RegGetValueW(HKEY_CLASSES_ROOT, w!(r"Outlook.Application\CLSID"), PCWSTR::null(), RRF_RT_REG_SZ, None, None, Some(&mut size)) }
+        .ok().map_err(missing)?;
+    unsafe { CLSIDFromProgID(w!("Outlook.Application")) }.map_err(missing)
+}
+
+pub fn installed() -> bool {
+    registered_class().is_ok()
+}
+
 /// Outlookにつなぐ(起動中ならそれに, なければ裏で起動する)
 fn connect() -> Result<IDispatch, Fail> {
-    let clsid = unsafe { CLSIDFromProgID(w!("Outlook.Application")) }.map_err(|e| Fail { reason: "Outlook is not installed", detail: format!("CLSIDFromProgID: {}", err_text(&e)) })?;
+    let clsid = registered_class()?;
     unsafe { CoCreateInstance::<_, IDispatch>(&clsid, None, CLSCTX_LOCAL_SERVER) }.map_err(|e| Fail { reason: "Could not start or connect to Outlook", detail: format!("CoCreateInstance: {}", err_text(&e)) })
 }
 

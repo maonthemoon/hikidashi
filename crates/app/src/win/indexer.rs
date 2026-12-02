@@ -35,6 +35,8 @@ pub const STATUS_DICT: usize = 3;
 
 /// 窓と裏のスレッドで共有するもの
 pub struct Shared {
+    /// Boxの`sync.db`の有無. 初回判定前は検索できるものとして扱う.
+    pub box_available: Mutex<Option<bool>>,
     /// Box, WSLの索引. `SLOT_USER`の場所は使わない(ユーザーフォルダーは`user_tables`)
     pub tables: Mutex<[Option<Arc<FileTable>>; 3]>,
     /// ユーザーフォルダーなど検索するフォルダーの索引. 根ごとに1つ(K90)
@@ -77,6 +79,7 @@ impl BoxLookup {
 impl Shared {
     pub fn new(config: Config) -> Arc<Shared> {
         Arc::new(Shared {
+            box_available: Mutex::new(None),
             tables: Mutex::new([None, None, None]),
             user_tables: Mutex::new(Vec::new()),
             apps: Mutex::new(None),
@@ -598,6 +601,8 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
         let gap = Duration::from_secs(5 * 60);
         match box_db_path(&cfg) {
             None => {
+                let changed = *shared.box_available.lock().unwrap() != Some(false);
+                *shared.box_available.lock().unwrap() = Some(false);
                 if shared.tables.lock().unwrap()[SLOT_BOX].is_some() || last_error != "no sync.db" {
                     storage::log("box drive: sync.db not found (Box is not searched)");
                 }
@@ -605,9 +610,12 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
                 shared.tables.lock().unwrap()[SLOT_BOX] = None;
                 *shared.box_lookup.lock().unwrap() = None;
                 last_stamp = None;
-                post(hwnd, WM_APP_INDEX);
+                if changed { post(hwnd, WM_APP_INDEX); }
             }
             Some(db) => {
+                let changed = *shared.box_available.lock().unwrap() != Some(true);
+                *shared.box_available.lock().unwrap() = Some(true);
+                if changed { post(hwnd, WM_APP_INDEX); }
                 let stamp = (db.clone(), box_db_stamp(&db));
                 let changed = last_stamp.as_ref() != Some(&stamp);
                 let due = last_read.is_none_or(|t| t.elapsed() >= gap);

@@ -85,10 +85,13 @@ pub struct RingItem {
 }
 
 /// キーワードを使える登録だけを, 登録順のままAllとMoreの間に挟む.
-pub fn ring_items(cfg: &Config, box_found: bool) -> Vec<RingItem> {
+pub fn ring_items(cfg: &Config, box_found: bool, outlook_found: bool) -> Vec<RingItem> {
     let mut items = vec![RingItem { kind: RingKind::All, name: "All", icon: Icon::Symbol(Sym::Search) }];
     for entry in cfg.ui.mode_buttons.iter().filter_map(|name| keyword(name)) {
-        if (entry.mode == Mode::Box && !box_found) || (entry.prefix)(&cfg.prefix).is_empty() {
+        if (entry.mode == Mode::Box && !box_found)
+            || (entry.mode == Mode::Calendar && !outlook_found)
+            || (entry.prefix)(&cfg.prefix).is_empty()
+        {
             continue;
         }
         items.push(RingItem { kind: RingKind::Mode(entry.mode), name: entry.name, icon: entry.icon.clone() });
@@ -354,7 +357,7 @@ mod tests {
     use crate::catalog::Catalog;
 
     fn kinds(cfg: &Config, box_found: bool) -> Vec<RingKind> {
-        ring_items(cfg, box_found).into_iter().map(|item| item.kind).collect()
+        ring_items(cfg, box_found, true).into_iter().map(|item| item.kind).collect()
     }
 
     #[test]
@@ -373,6 +376,15 @@ mod tests {
         assert_eq!(kinds(&cfg, false), [RingKind::All, RingKind::Mode(Mode::Calc), RingKind::More]);
         cfg.ui.mode_buttons.clear();
         assert_eq!(kinds(&cfg, true), [RingKind::All, RingKind::More]);
+    }
+
+    #[test]
+    fn default_ring_hides_calendar_without_outlook() {
+        let cfg = Config::default();
+        let names: Vec<_> = ring_items(&cfg, false, false).into_iter().map(|item| item.name).collect();
+        assert_eq!(names, ["All", "Files and folders", "Calculator", "ChatGPT", "More"]);
+        assert!(ring_items(&cfg, false, true).iter().any(|item| item.name == "Calendar"));
+        assert!(cfg.ui.mode_buttons.iter().any(|name| name == "calendar"));
     }
 
     #[test]
@@ -400,7 +412,7 @@ mod tests {
         let help = crate::help::rows(&cfg, &crate::help::HelpSources { system: &none, apps: &none, commands: &none }, vec![], "");
         for keyword in &KEYWORDS {
             cfg.ui.mode_buttons = vec![keyword.key.to_string()];
-            let items = ring_items(&cfg, true);
+            let items = ring_items(&cfg, true, true);
             assert_eq!(items[0].icon, Icon::Symbol(Sym::Search));
             assert_eq!(items[2].icon, Icon::Symbol(Sym::Help));
             let prefix = format!("{} ", (keyword.prefix)(&cfg.prefix));
@@ -665,7 +677,7 @@ mod tests {
         let saved = crate::config::to_toml(&cfg);
         assert!(saved.contains("mode_buttons = ['calendar', 'box', 'clipboard', 'chatgpt', 'app']"));
         let read = Config::parse(&saved).unwrap();
-        let names: Vec<_> = ring_items(&read, false).iter().map(|item| item.name).collect();
+        let names: Vec<_> = ring_items(&read, false, true).iter().map(|item| item.name).collect();
         assert_eq!(names, ["All", "Calendar", "Clipboard history", "ChatGPT", "Apps", "More"]);
     }
 }

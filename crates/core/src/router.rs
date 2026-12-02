@@ -63,6 +63,17 @@ impl Mode {
             Mode::Calendar => "calendar",
         }
     }
+
+    pub fn prefix(self, prefixes: &config::Prefix) -> &str {
+        help::KEYWORDS.iter().find(|entry| entry.mode == self).map_or("", |entry| (entry.prefix)(prefixes))
+    }
+
+    /// 入力欄の左に出す印の名前と, 薄い色で添えるキーワード.
+    pub fn chip_label(self, prefixes: &config::Prefix) -> (&'static str, &str) {
+        let name = if self == Mode::All { "All ▾" } else { self.label() };
+        let prefix = self.prefix(prefixes);
+        (name, if prefix == name { "" } else { prefix })
+    }
 }
 
 /// 先頭の接頭辞(`f `など)を読み取る. 返り値は(種類, 残りの文字).
@@ -737,6 +748,40 @@ pub fn right_arrow(caret_at_end: bool, action: Option<&Action>) -> RightArrow {
     }
 }
 
+/// 検索先が使えないか, 検索する名前がまだないときの案内.
+pub fn search_notice(mode: Mode, text: &str, available: bool) -> Option<Row> {
+    let (name, sub) = match (mode, available) {
+        (Mode::Wsl, false) => ("WSL is not installed", "Install WSL to search your WSL home"),
+        (Mode::Box, false) => ("Box Drive was not found", "Box Drive's sync folder is needed to search Box"),
+        _ if !text.trim().is_empty() => return None,
+        _ => {
+            let sub = match mode {
+                Mode::Wsl => "Searches your WSL home",
+                Mode::Box => "Searches Box Drive",
+                Mode::App => "Searches apps",
+                Mode::File => "Searches files and folders",
+                Mode::Bookmark => "Searches Chrome and Edge bookmarks",
+                _ => return None,
+            };
+            ("Type a name to search", sub)
+        }
+    };
+    Some(Row {
+        name: name.into(),
+        sub: sub.into(),
+        sub_bold: vec![],
+        sub_full_path: None,
+        tag: "",
+        positions: vec![],
+        action: Action::Copy(String::new()),
+        learn_key: None,
+        warn: false,
+        icon: Icon::Symbol(Sym::Search),
+        score: 0,
+        parts: Default::default(),
+    })
+}
+
 /// 一覧の行を作る. `file_hits`はファイルの検索の結果(まだなら空. 遅い検索は見つかった分から足す. J1).
 pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> (Mode, Vec<Row>) {
     let prefixes = ctx.config.prefixes();
@@ -853,7 +898,7 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
         if mode == Mode::Kill {
             return ctx.sources.processes.items.iter().enumerate().map(|(i, it)| catalog_row(Source::Processes, i, it)).collect();
         }
-        return vec![];
+        return search_notice(mode, text_trim, true).into_iter().collect();
     }
     if let Some(words) = help::filter_words(mode, text_trim) {
         return help::rows(ctx.config, &help::HelpSources { system: ctx.sources.system, apps: ctx.sources.apps, commands: ctx.sources.commands }, vec![], words);
@@ -1018,10 +1063,10 @@ mod tests {
         assert_eq!((lock.tag, lock.icon.clone(), help::keyword_chip(lock)), ("system", Icon::Symbol(Sym::Lock), None));
         let key = rows.iter().find(|r| r.tag == "key").unwrap();
         assert_eq!((key.icon.clone(), help::keyword_chip(key)), (Icon::Symbol(Sym::Keyboard), None));
-        let last = rows.iter().take_while(|r| matches!(r.tag, "keyword" | "command")).last().unwrap();
-        assert_eq!((last.name.as_str(), last.tag), ("jira", "command"));
-        assert_eq!(last.action, Action::Fill("jira ".into()));
-        assert_eq!((help::keyword_chip(last), last.icon.clone()), (Some(("jira", true)), Icon::Symbol(Sym::Globe)));
+        let command = rows.iter().find(|r| r.tag == "command").unwrap();
+        assert_eq!(command.name, "jira");
+        assert_eq!(command.action, Action::Fill("jira ".into()));
+        assert_eq!((help::keyword_chip(command), command.icon.clone()), (Some(("jira", true)), Icon::Symbol(Sym::Globe)));
         // キーワードで絞れる
         let none = Catalog::new(vec![]);
         let snap = help::rows(&cfg, &help::HelpSources { system: &none, apps: &none, commands: &none }, vec![], "snap");
@@ -1557,6 +1602,52 @@ mod tests {
         ] {
             let (mode, text) = parse(input, &prefixes);
             assert_eq!(file_scope(mode, input, text), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn mode_chip_labels_follow_prefix_settings() {
+        let mut cfg = Config::default();
+        assert_eq!(Mode::All.chip_label(&cfg.prefix), ("All ▾", ""));
+        assert_eq!(Mode::Calc.chip_label(&cfg.prefix), ("calc", "="));
+        assert_eq!(Mode::Calendar.chip_label(&cfg.prefix), ("calendar", "cal"));
+        assert_eq!(Mode::Kill.chip_label(&cfg.prefix), ("kill", "k"));
+        assert_eq!(Mode::File.chip_label(&cfg.prefix), ("file", "f"));
+        assert_eq!(Mode::Snapshot.chip_label(&cfg.prefix), ("snap", ""));
+        cfg.prefix.file = "docs".into();
+        assert_eq!(Mode::File.chip_label(&cfg.prefix), ("file", "docs"));
+        cfg.prefix.file.clear();
+        assert_eq!(Mode::File.chip_label(&cfg.prefix), ("file", ""));
+    }
+
+    #[test]
+    fn scoped_search_prompts_for_input_and_explains_missing_apps() {
+        let w = world();
+        for (input, mode, sub) in [
+            ("w ", Mode::Wsl, "Searches your WSL home"),
+            ("bx ", Mode::Box, "Searches Box Drive"),
+            ("a ", Mode::App, "Searches apps"),
+            ("f ", Mode::File, "Searches files and folders"),
+            ("b ", Mode::Bookmark, "Searches Chrome and Edge bookmarks"),
+        ] {
+            let (parsed, rows) = run_query(&w, input, None);
+            assert_eq!(parsed, mode);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Type a name to search");
+            assert_eq!(rows[0].sub, sub);
+            assert_eq!(rows[0].action, Action::Copy(String::new()));
+            assert!(search_notice(mode, "file", true).is_none());
+        }
+        for (mode, name, sub) in [
+            (Mode::Wsl, "WSL is not installed", "Install WSL to search your WSL home"),
+            (Mode::Box, "Box Drive was not found", "Box Drive's sync folder is needed to search Box"),
+        ] {
+            for text in ["", "file"] {
+                let row = search_notice(mode, text, false).unwrap();
+                assert_eq!(row.name, name);
+                assert_eq!(row.sub, sub);
+                assert_eq!(row.action, Action::Copy(String::new()));
+            }
         }
     }
 

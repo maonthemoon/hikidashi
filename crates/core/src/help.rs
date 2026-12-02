@@ -73,6 +73,31 @@ pub fn filter_words(mode: Mode, text: &str) -> Option<&str> {
     }
 }
 
+/// 下の案内に使う, 検索窓のキー.
+pub struct SearchKeys<'a> {
+    pub help: &'a str,
+    pub history: &'a str,
+    pub enter: &'a str,
+    pub actions: &'a str,
+    pub complete: &'a str,
+    pub save: &'a str,
+}
+
+/// キーと説明を表示順に返す. 割り当てのない項目は出さない.
+pub fn shortcut_hints<'a>(mode: Mode, text: &str, has_results: bool, keys: &SearchKeys<'a>) -> Vec<(&'a str, &'static str)> {
+    let hints: &[(_, _)] = match mode {
+        Mode::All if text.is_empty() => &[(keys.help, "Help"), (keys.history, "History")],
+        Mode::All if filter_words(mode, text).is_some() => &[],
+        Mode::All | Mode::App | Mode::File | Mode::Bookmark | Mode::Wsl | Mode::Box if has_results => {
+            &[(keys.enter, "Open"), (keys.actions, "Actions"), (keys.complete, "Complete")]
+        }
+        Mode::Calc => &[(keys.enter, "Copy"), (keys.save, "Save")],
+        Mode::Kill => &[(keys.enter, "End")],
+        _ => &[],
+    };
+    hints.iter().copied().filter(|(key, _)| !key.trim().is_empty()).collect()
+}
+
 /// キーワードを入れる行. 2行目は説明, キーワードは右端のタグに出す(K74). キーワードでも絞れるよう別名に入れる
 pub fn help_row(keyword: &str, name: &str, desc: &str, tag: &'static str) -> Entry {
     let icon = match tag {
@@ -190,12 +215,13 @@ fn syntax_entries() -> impl Iterator<Item = Entry> {
 }
 
 fn key_entries(cfg: &Config) -> impl Iterator<Item = Entry> + '_ {
-    let keys: [(&str, &str, &str, &str); 10] = [
+    let keys: [(&str, &str, &str, &str); 11] = [
         (&cfg.hotkeys.selection, "Search the text selected in any app", "selection", "選択 選んだ文字"),
         (&cfg.keys.write, "Write a long question to ChatGPT", "longq", "長い質問 改行 chatgpt"),
         (&cfg.keys.chatgpt, "Ask ChatGPT even if something matches", "keys", "質問 chatgpt"),
         (&cfg.keys.google, "Search the words on Google", "web", "検索 google"),
         (&cfg.keys.admin, "Run as administrator", "keys", "管理者"),
+        (&cfg.keys.terminal, "Open the folder in a terminal", "keys", "ターミナル"),
         ("Tab", "Complete the selected row", "keys", "補完"),
         ("→", "Actions for the selected row", "tab", "メニュー 操作 右"),
         ("Ctrl+S", "Save the result (see snap)", "snap", "保存"),
@@ -292,6 +318,7 @@ pub fn rows(cfg: &Config, src: &HelpSources, plugins: Vec<Entry>, words: &str) -
     }
     let system = src.system;
     let mut entries = keyword_entries(cfg);
+    entries.extend(key_entries(cfg));
     for c in &cfg.command {
         let title = c.title.as_deref().unwrap_or(&c.name);
         let (_, what) = c.target().unwrap_or((crate::config::CommandKind::Run, ""));
@@ -312,7 +339,6 @@ pub fn rows(cfg: &Config, src: &HelpSources, plugins: Vec<Entry>, words: &str) -
         entries.extend(calc_entries(&cfg.prefix.calc));
     }
     entries.extend(syntax_entries());
-    entries.extend(key_entries(cfg));
 
     let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
     let rows: Vec<Row> = entries.into_iter().filter(|entry| entry.matches(&words)).map(|entry| entry.row).collect();
@@ -377,6 +403,35 @@ mod tests {
     }
 
     #[test]
+    fn search_shortcuts_follow_mode_input_and_results() {
+        let keys = SearchKeys { help: "?", history: "↑", enter: "Enter", actions: "→", complete: "Tab", save: "Ctrl+S" };
+        let hint = |mode, text, rows| shortcut_hints(mode, text, rows, &keys);
+        use Mode::*;
+        assert_eq!(hint(All, "", false), [("?", "Help"), ("↑", "History")]);
+        assert_eq!(hint(All, "", true), [("?", "Help"), ("↑", "History")]);
+        for mode in [All, App, File, Bookmark, Wsl, Box] {
+            assert_eq!(hint(mode, "kaigi", true), [("Enter", "Open"), ("→", "Actions"), ("Tab", "Complete")]);
+            assert!(hint(mode, "kaigi", false).is_empty());
+        }
+        assert_eq!(hint(Calc, "1+2", true), [("Enter", "Copy"), ("Ctrl+S", "Save")]);
+        assert_eq!(hint(Kill, "", true), [("Enter", "End")]);
+        for mode in [Calendar, Clipboard, Google, ChatGpt, Snapshot] {
+            assert!(hint(mode, "", true).is_empty());
+        }
+        assert!(hint(All, "?", true).is_empty());
+        assert!(hint(All, "? keys", true).is_empty());
+    }
+
+    #[test]
+    fn search_shortcuts_omit_unassigned_keys() {
+        let keys = SearchKeys { help: "", history: "↑", enter: "", actions: " ", complete: "Tab", save: "" };
+        assert_eq!(shortcut_hints(Mode::All, "", false, &keys), [("↑", "History")]);
+        assert_eq!(shortcut_hints(Mode::File, "note", true, &keys), [("Tab", "Complete")]);
+        assert!(shortcut_hints(Mode::Calc, "2", true, &keys).is_empty());
+        assert!(shortcut_hints(Mode::Kill, "", true, &keys).is_empty());
+    }
+
+    #[test]
     fn alias_list_k91() {
         let cfg = Config::parse("[alias]\nppt = \"PowerPoint\"\nxx = \"Missing\"\n[[command]]\nname = \"tracker\"\ntitle = \"Open an issue\"\nurl = \"https://tracker.example.com/{q}\"\n[[command]]\nname = \"mitsumori\"\nfile = 'C:\\m.xlsx'\n").unwrap();
         let apps = Catalog::new(vec![crate::catalog::Item::new(Kind::App, "PowerPoint", "", r"C:\pp.exe")]);
@@ -417,20 +472,20 @@ mod tests {
     #[test]
     fn all_rows_in_display_order() {
         let rows = build(&Config::default(), "?");
-        assert_eq!(rows.len(), 67);
+        assert_eq!(rows.len(), 68);
         for (range, tag) in [
             (0..12, "keyword"),
-            (12..22, "system"),
-            (22..35, "calc"),
-            (35..57, "syntax"),
-            (57..67, "key"),
+            (12..23, "key"),
+            (23..33, "system"),
+            (33..46, "calc"),
+            (46..68, "syntax"),
         ] {
             assert!(rows[range].iter().all(|row| row.tag == tag));
         }
 
         let items = builtin::system_items();
         let mut confirm = Vec::new();
-        for (index, (row, item)) in rows[12..21].iter().zip(&items).enumerate() {
+        for (index, (row, item)) in rows[23..33].iter().zip(&items).enumerate() {
             assert_eq!(row.name, item.name);
             assert_eq!(row.sub, item.sub);
             assert_eq!(row.action, Action::Item { source: Source::System, index });
@@ -467,7 +522,7 @@ mod tests {
         assert_eq!(kind.len(), 12);
         assert!(kind.iter().all(|row| row.name.starts_with("kind:")));
         assert_eq!(names(&build(&cfg, "? ロック")), ["Lock"]);
-        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[12..22]);
+        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[23..33]);
         assert_eq!(names(&build(&cfg, "? SYSTEM ロック\tSCREEN LOC")), ["Lock"]);
 
         let missing = build(&cfg, "? zzz");
@@ -521,7 +576,7 @@ mod tests {
         let none = Catalog::new(vec![]);
         let src = HelpSources { system: &system, apps: &none, commands: &none };
         let all = rows(&cfg, &src, plugins(), "");
-        assert_eq!(names(&all[12..16]), ["jira", "MIPI", "Wiki", "Lock"]);
+        assert_eq!(names(&all[23..27]), ["jira", "MIPI", "Wiki", "Lock"]);
         let filtered = rows(&cfg, &src, plugins(), "script NOTES");
         assert_eq!(names(&filtered), ["Wiki"]);
         assert_eq!(filtered[0].action, Action::Fill("wiki ".into()));
@@ -567,20 +622,29 @@ mod tests {
     #[test]
     fn key_rows_link_to_manual_and_follow_config() {
         let manual = include_str!("../../../docs/manual.html");
-        let mut cfg = Config::default();
+        let cfg = Config::default();
         let all = build(&cfg, "?");
-        for row in &all[57..] {
+        for row in all.iter().filter(|row| row.tag == "key") {
             let Action::Manual(id) = &row.action else { panic!("{}: {:?}", row.name, row.action) };
             assert!(manual.contains(&format!("id=\"{id}\"")), "{id}");
         }
 
-        cfg.keys.chatgpt = "Alt+Q".into();
-        let changed = build(&cfg, "? KEY CHATGPT matches");
-        assert_eq!(names(&changed), ["Alt+Q"]);
-        assert_eq!(changed[0].action, Action::Manual("keys".into()));
-        cfg.keys.chatgpt.clear();
-        assert_eq!(names(&build(&cfg, "? KEY CHATGPT matches")), ["No matching help"]);
-        assert_eq!(build(&cfg, "?").iter().filter(|row| row.tag == "key").count(), 9);
+        for (search, key, default, manual_id) in [
+            ("chatgpt matches", "chatgpt", "Ctrl+Enter", "keys"),
+            ("search google", "google", "Ctrl+Alt+Enter", "web"),
+            ("long question", "write", "Shift+Enter", "longq"),
+            ("administrator", "admin", "Ctrl+Shift+Enter", "keys"),
+            ("terminal", "terminal", "Alt+Enter", "keys"),
+        ] {
+            let key_rows = |cfg| build(cfg, &format!("? {search}")).into_iter().filter(|row| row.tag == "key").collect::<Vec<_>>();
+            assert_eq!(names(&key_rows(&cfg)), [default]);
+            let assigned = Config::parse(&format!("[keys]\n{key} = 'Alt+Shift+Enter'")).unwrap();
+            let changed = key_rows(&assigned);
+            assert_eq!(names(&changed), ["Alt+Shift+Enter"]);
+            assert_eq!(changed[0].action, Action::Manual(manual_id.into()));
+            let disabled = Config::parse(&format!("[keys]\n{key} = ''")).unwrap();
+            assert!(key_rows(&disabled).is_empty());
+        }
     }
 
     #[test]
@@ -594,6 +658,6 @@ google = " \tCtrl+Alt+Enter\t "
 "#).unwrap();
         let rows = build(&cfg, "?");
         let keys: Vec<&str> = rows.iter().filter(|row| row.tag == "key").map(|row| row.name.as_str()).collect();
-        assert_eq!(keys, ["Shift+Enter", "Ctrl+Alt+Enter", "Ctrl+Shift+Enter", "Tab", "→", "Ctrl+S", "↑", "Backspace"]);
+        assert_eq!(keys, ["Shift+Enter", "Ctrl+Alt+Enter", "Ctrl+Shift+Enter", "Alt+Enter", "Tab", "→", "Ctrl+S", "↑", "Backspace"]);
     }
 }

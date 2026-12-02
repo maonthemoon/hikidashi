@@ -4,7 +4,7 @@ use super::icons::glyph;
 use super::system::pick_font;
 use super::theme::*;
 use super::util::{mix, rgb, wide};
-use super::App;
+use super::{App, StatusText};
 use hikidashi_core::builtin::SysAction;
 use hikidashi_core::catalog::Kind;
 use hikidashi_core::help;
@@ -290,21 +290,22 @@ fn draw_glyph(hdc: HDC, app: &App, g: char, x: i32, y: i32, size: i32, color: u3
 fn chip_width(app: &App) -> i32 {
     unsafe {
         let hdc = GetDC(Some(app.hwnd));
-        let w = text_width(hdc, app.fonts.tag, chip_label(app)) + 2 * s(8, app.dpi);
+        let (name, prefix) = chip_label(app);
+        let font = app.fonts.tag;
+        let mut w = text_width(hdc, font, name) + 2 * s(8, app.dpi);
+        if !prefix.is_empty() {
+            w += text_width(hdc, font, " ") + text_width(hdc, font, prefix);
+        }
         ReleaseDC(Some(app.hwnd), hdc);
         w
     }
 }
 
-pub(super) fn mode_label(mode: Mode) -> &'static str {
-    if mode == Mode::All { "mode" } else { mode.label() }
-}
-
-fn chip_label(app: &App) -> &'static str {
+fn chip_label(app: &App) -> (&'static str, &str) {
     if app.capture {
-        return "hotkey";
+        return ("hotkey", "");
     }
-    mode_label(app.mode)
+    app.mode.chip_label(&app.config.prefix)
 }
 
 pub(super) fn chip_rect(app: &App) -> RECT {
@@ -335,13 +336,26 @@ fn draw_mode_chip(hdc: HDC, app: &App) {
             round_fill(hdc, &rc, radius, p.bg_subtle);
         }
         let border = if is_dark() { p.border } else { 0xC4C1B6 };
-        super::parts::round_outline(hdc, &rc, radius, s(1, d).max(1), border, true);
-        if hover { p.text } else if is_dark() { p.text_tertiary } else { 0x87867F }
+        super::parts::round_outline(hdc, &rc, radius, s(1, d).max(1), border, false);
+        if hover { p.text } else { p.text_tertiary }
     } else {
         round_fill(hdc, &rc, radius, p.bg_muted);
         p.text
     };
-    draw_text(hdc, app.fonts.tag, chip_label(app), color, &mut rc, DT_CENTER | DT_VCENTER);
+    let (name, prefix) = chip_label(app);
+    let font = app.fonts.tag;
+    if prefix.is_empty() {
+        draw_text(hdc, font, name, color, &mut rc, DT_CENTER | DT_VCENTER);
+    } else {
+        let padding = s(8, d);
+        rc.left += padding;
+        rc.right -= padding;
+        let mut name_rect = rc;
+        draw_text(hdc, font, name, color, &mut name_rect, DT_VCENTER);
+        rc.left += text_width(hdc, font, name) + text_width(hdc, font, " ");
+        let prefix_color = if open { mix(p.accent_text, p.bg, 0.55) } else { p.text_tertiary };
+        draw_text(hdc, font, prefix, prefix_color, &mut rc, DT_VCENTER | DT_END_ELLIPSIS);
+    }
 }
 
 /// 入力欄の下の線の場所. 書く窓(K22)では下の案内の上
@@ -497,11 +511,16 @@ pub fn paint(app: &mut App) {
 
         // 状態の行(索引を作っている, 設定の書き間違い, エラーなど)
         if app.menu.is_none() {
-            if let Some((t, err)) = app.status_text() {
+            if let Some(status) = app.status_text() {
                 let top = h - s(STATUS_H, d);
                 fill(mem, &RECT { left: 0, top, right: w, bottom: h }, pal().bg_subtle);
                 let mut src = RECT { left: s(PAD_X, d), top, right: w - s(PAD_X, d), bottom: h };
-                draw_text(mem, app.fonts.sub, &t, if err { pal().danger } else { pal().text_tertiary }, &mut src, DT_VCENTER | DT_END_ELLIPSIS);
+                match status {
+                    StatusText::Message(text, error) => {
+                        draw_text(mem, app.fonts.sub, &text, if error { pal().danger } else { pal().text_tertiary }, &mut src, DT_VCENTER | DT_END_ELLIPSIS);
+                    }
+                    StatusText::Shortcuts(hints) => draw_shortcuts(mem, app.fonts.sub, src, &hints),
+                }
             }
         }
         let _ = y;
@@ -511,6 +530,22 @@ pub fn paint(app: &mut App) {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         let _ = EndPaint(app.hwnd, &ps);
+    }
+}
+
+fn draw_shortcuts(hdc: HDC, font: HFONT, mut rc: RECT, hints: &[(&str, &str)]) {
+    let p = pal();
+    for (i, (key, description)) in hints.iter().enumerate() {
+        let separator = if i + 1 < hints.len() { " · " } else { "" };
+        let text = format!(" {description}{separator}");
+        for (part, color) in [(*key, p.text_secondary), (&text, p.text_tertiary)] {
+            if rc.left >= rc.right {
+                return;
+            }
+            let mut segment = rc;
+            draw_text(hdc, font, part, color, &mut segment, DT_VCENTER | DT_END_ELLIPSIS);
+            rc.left += text_width(hdc, font, part);
+        }
     }
 }
 
@@ -559,7 +594,7 @@ fn paint_compose(hdc: HDC, app: &App, w: i32, h: i32) {
     } else {
         hikidashi_core::attach::REMOVE_HINT
     };
-    let (t, err) = app.status_text().unwrap_or_else(|| (hint.into(), false));
+    let (t, err) = app.status_message().unwrap_or_else(|| (hint.into(), false));
     let mut src = RECT { left, top, right: crc.left - s(12, d), bottom: h };
     draw_text(hdc, app.fonts.sub, &t, if err { pal().danger } else { pal().text_tertiary }, &mut src, DT_VCENTER | DT_END_ELLIPSIS);
     // 上の帯(K24のQ2): ChatGPTに送る窓だと分かるよう, 左に印(接頭辞の印と同じ形), 右にキーの案内

@@ -262,6 +262,7 @@ pub struct App {
     clip_ignore: Option<u32>,
     /// Outlookの予定(`cal `. K62)
     cal: outlook::Cal,
+    outlook_installed: bool,
     /// `cal`の一覧を開いているときの, 最初に見せる行. 行が少なくてもここまでスクロールできる.
     calendar_top: Option<usize>,
     /// 窓を出す前に前面にあった窓. 窓が出ているときに選んだ文字を読むとき, ここへ戻す
@@ -371,26 +372,16 @@ fn scale(v: i32, dpi: u32) -> i32 {
     (v as i64 * dpi as i64 / 96) as i32
 }
 
-impl App {
-    fn prefix_of(&self, m: Mode) -> &str {
-        let p = &self.config.prefix;
-        match m {
-            Mode::App => &p.app,
-            Mode::File => &p.file,
-            Mode::Bookmark => &p.bookmark,
-            Mode::Kill => &p.kill,
-            Mode::Wsl => &p.wsl,
-            Mode::Box => &p.boxdrive,
-            Mode::Google => &p.google,
-            Mode::ChatGpt => &p.chatgpt,
-            Mode::Clipboard => &p.clipboard,
-            Mode::Calc => &p.calc,
-            Mode::Snapshot => &p.snapshot,
-            Mode::Calendar => &p.calendar,
-            Mode::All => "",
-        }
-    }
+fn mode_log_label(mode: Mode) -> &'static str {
+    if mode == Mode::All { "mode" } else { mode.label() }
+}
 
+enum StatusText {
+    Message(String, bool),
+    Shortcuts(Vec<(&'static str, &'static str)>),
+}
+
+impl App {
     fn edit_text(&self) -> String {
         unsafe {
             let len = GetWindowTextLengthW(self.edit);
@@ -406,7 +397,7 @@ impl App {
         if self.mode == Mode::All {
             t
         } else {
-            format!("{} {}", self.prefix_of(self.mode), t)
+            format!("{} {}", self.mode.prefix(&self.config.prefix), t)
         }
     }
 
@@ -612,6 +603,14 @@ impl App {
 
     /// ふつうの検索ではない一覧. なければNone
     fn special_rows(&mut self, text: &str) -> Option<Vec<Row>> {
+        let available = match self.mode {
+            Mode::Wsl => system::wsl_installed(),
+            Mode::Box => self.shared.box_available.lock().unwrap().unwrap_or(true),
+            _ => true,
+        };
+        if !available {
+            return router::search_notice(self.mode, text, false).map(|row| vec![row]);
+        }
         if self.mode == Mode::Clipboard {
             return Some(clip_rows(&self.clips, text));
         }
@@ -762,7 +761,7 @@ impl App {
         }
     }
 
-    pub fn status_text(&self) -> Option<(String, bool)> {
+    fn status_message(&self) -> Option<(String, bool)> {
         if let Some(e) = &self.config_error {
             return Some((e.clone(), true));
         }
@@ -798,6 +797,25 @@ impl App {
             return Some(("Esc to cancel".into(), false));
         }
         None
+    }
+
+    fn status_text(&self) -> Option<StatusText> {
+        if let Some((text, error)) = self.status_message() {
+            return Some(StatusText::Message(text, error));
+        }
+        if self.composing() || self.menu.is_some() {
+            return None;
+        }
+        // [keys]は修飾キーを足したEnter用. ここで案内する操作は固定キーを使う.
+        const KEYS: help::SearchKeys<'static> = help::SearchKeys {
+            help: "?", history: "↑", enter: "Enter", actions: "→", complete: "Tab", save: "Ctrl+S",
+        };
+        if self.script_view || !matches!(self.mode, Mode::All | Mode::App | Mode::File | Mode::Bookmark | Mode::Wsl | Mode::Box | Mode::Calc | Mode::Kill) {
+            return None;
+        }
+        let has_results = self.rows.iter().any(|row| !matches!(&row.action, Action::Copy(s) if s.is_empty()));
+        let hints = help::shortcut_hints(self.mode, &self.edit_text(), has_results, &KEYS);
+        (!hints.is_empty()).then_some(StatusText::Shortcuts(hints))
     }
 
     /// 窓の高さと入力欄の位置を決めて描き直す
@@ -1571,7 +1589,7 @@ impl App {
     fn pick_mode_ring(&mut self, kind: RingKind, name: &str) {
         self.remove_mode_ring();
         let mode = kind.mode();
-        storage::log(&format!("mode ring: pick {name} (mode {})", paint::mode_label(mode)));
+        storage::log(&format!("mode ring: pick {name} (mode {})", mode_log_label(mode)));
         self.history.reset();
         self.snap_view = None;
         self.message = None;
@@ -4606,6 +4624,7 @@ pub fn run() {
         clip_listening: false,
         clip_ignore: None,
         cal: Default::default(),
+        outlook_installed: outlook::installed(),
         calendar_top: None,
         prev_fg: 0,
         selection_wait: None,

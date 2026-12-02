@@ -72,7 +72,7 @@ impl Ring {
             right: corners[1].x as f32, bottom: corners[1].y as f32,
         };
         let fonts = Fonts::new(scale)?;
-        let items = modering::ring_items(&app.config, indexer::box_dir(&app.config).is_some());
+        let items = modering::ring_items(&app.config, indexer::box_dir(&app.config).is_some(), app.outlook_installed);
         let measure = Layer::new(1, 1)?;
         let sizes = measure.draw(|g| {
             let check_width = fonts.measure(g, "✓", &fonts.bold) + 3.0 * scale;
@@ -118,7 +118,7 @@ impl Ring {
         let placement = match layout.placement { Placement::Arc => "arc", Placement::Inside => "inside" };
         let room = window.left - monitor.rcWork.left;
         let need = layout.arc_need.ceil() as i32;
-        storage::log(&format!("mode ring: open {placement} current={} room={room} need={need}", paint::mode_label(app.mode)));
+        storage::log(&format!("mode ring: open {placement} current={} room={room} need={need}", super::mode_log_label(app.mode)));
         let coordinates: Vec<_> = ring.buttons.iter().map(|b| format!("{}@{},{}", b.item.name, b.center.x.round() as i32, b.center.y.round() as i32)).collect();
         storage::log(&format!("mode ring: buttons {}", coordinates.join("|")));
         Some(ring)
