@@ -9,7 +9,7 @@ use hikidashi_core::builtin::SysAction;
 use hikidashi_core::catalog::Kind;
 use hikidashi_core::help;
 use hikidashi_core::kill;
-use hikidashi_core::router::{Action, Icon, Mode, Row, Source, Sym};
+use hikidashi_core::router::{split_display_name, Action, Icon, Mode, Row, Source, Sym};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{RECT, SIZE};
@@ -153,25 +153,60 @@ fn draw_text(hdc: HDC, f: HFONT, t: &str, color: u32, rc: &mut RECT, flags: DRAW
     }
 }
 
-/// 一致した文字を太字にして名前を描く(J7). 入りきらなければ末尾を「…」にする
+/// 一致した文字を太字にして名前を描く(J7). 入りきらなければ中ほどを「…」にする.
 fn draw_name(hdc: HDC, app: &App, name: &str, positions: &[u32], x: i32, y: i32, max_w: i32, color: u32, all_bold: bool, accent_match: bool) {
-    let chars: Vec<char> = name.chars().collect();
-    let bold_at = |i: usize| all_bold || positions.contains(&(i as u32));
-    // 同じ太さの文字をまとめる
-    let mut runs: Vec<(String, bool)> = Vec::new();
-    for (i, c) in chars.iter().enumerate() {
-        let b = bold_at(i);
-        match runs.last_mut() {
-            Some((t, rb)) if *rb == b => t.push(*c),
-            _ => runs.push((c.to_string(), b)),
+    if max_w <= 0 || name.is_empty() {
+        return;
+    }
+    let len = name.chars().count();
+    let mut bold = vec![all_bold; len];
+    for &i in positions {
+        if let Some(b) = bold.get_mut(i as usize) {
+            *b = true;
         }
     }
-    let runs: Vec<_> = runs.iter().map(|(t, bold)| {
-        let font = if *bold { app.fonts.name_bold } else { app.fonts.name };
-        let ink = if *bold && accent_match { pal().accent_text } else { color };
-        (t.as_str(), font, ink)
-    }).collect();
-    draw_runs(hdc, &runs, app.fonts.name, x, y, max_w, color, false);
+    let fonts = [app.fonts.name, app.fonts.name_bold];
+    let measure = |limit| {
+        let (head, tail) = split_display_name(name, limit);
+        let ellipsis = tail.map(|_| ('…', false));
+        let tail = tail.unwrap_or_default();
+        let head = head.chars().zip(bold.iter().copied());
+        let tail = tail.chars().zip(bold[len - tail.chars().count()..].iter().copied());
+        let mut runs: Vec<(String, bool, i32)> = Vec::new();
+        for (c, b) in head.chain(ellipsis).chain(tail) {
+            match runs.last_mut() {
+                Some((text, same, _)) if *same == b => text.push(c),
+                _ => runs.push((c.to_string(), b, 0)),
+            }
+        }
+        let mut total = 0;
+        for (text, b, width) in &mut runs {
+            *width = text_width(hdc, fonts[usize::from(*b)], text);
+            total += *width;
+        }
+        (runs, total)
+    };
+    let (mut runs, total) = measure(len);
+    if total > max_w {
+        let (mut low, mut high) = (0, len - 1);
+        runs.clear();
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let (candidate, width) = measure(mid);
+            if width <= max_w {
+                low = mid;
+                runs = candidate;
+            } else {
+                high = mid - 1;
+            }
+        }
+    }
+    let mut cx = x;
+    for (text, b, width) in runs {
+        let ink = if b && accent_match { pal().accent_text } else { color };
+        draw_run(hdc, &text, fonts[usize::from(b)], cx, y, ink);
+        cx += width;
+    }
 }
 
 /// 異なる太さの文字を続けて描く. 全部が入らないときは「…」の幅を取ってから切る.
@@ -474,7 +509,7 @@ pub fn paint(app: &mut App) {
             for (i, it) in menu.items.iter().enumerate() {
                 let rr = RECT { left: pad, top: y, right: w - pad, bottom: y + s(ROW_H, d) };
                 if i == menu.sel {
-                    round_fill(mem, &rr, s(8, d), pal().bg_muted);
+                    draw_selected_row(mem, &rr, d);
                 }
                 let isz = s(ICON, d);
                 draw_glyph(mem, app, it.glyph, pad + s(12, d), y + (s(ROW_H, d) - isz) / 2, isz, pal().text_secondary, true);
@@ -655,12 +690,17 @@ fn draw_band(hdc: HDC, app: &App, band: &[hikidashi_ext::Seg], pad: i32, y: i32,
     }
 }
 
+fn draw_selected_row(hdc: HDC, r: &RECT, dpi: u32) {
+    round_fill(hdc, r, s(8, dpi), pal().bg_muted);
+    super::parts::selection_mark(hdc, r, dpi);
+}
+
 fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pad: i32, y: i32, w: i32) {
     let d = app.dpi;
     let rh = s(ROW_H, d);
     let rr = RECT { left: pad, top: y, right: w - pad, bottom: y + rh };
     if selected {
-        round_fill(hdc, &rr, s(8, d), pal().bg_muted);
+        draw_selected_row(hdc, &rr, d);
     }
     if app.ext.view {
         if let Some(b) = app.ext.bands.get(index).filter(|b| !b.is_empty()) {
@@ -716,7 +756,7 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
         (row.name.as_str(), row.sub.as_str(), color)
     };
     let positions = if confirm { &[][..] } else { &row.positions };
-    let accent_match = is_dark() && !selected && !confirm && !ended;
+    let accent_match = is_dark() && !confirm && !ended;
     if sub.is_empty() {
         draw_name(hdc, app, name, positions, nx, y + (rh - name_h) / 2, max_w, color, confirm, accent_match);
     } else {

@@ -10,7 +10,7 @@ use crate::help;
 use crate::learn::Learn;
 use crate::pathlike::{self, Pasted};
 use crate::search::{match_rank, Prepared};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 /// 窓に一度に見える行の数(A4)
@@ -113,7 +113,7 @@ pub fn file_scope(mode: Mode, input: &str, text: &str) -> Option<FileScope> {
 }
 
 /// 行の元になった一覧
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
     Apps,
     Bookmarks,
@@ -791,6 +791,12 @@ pub fn build(input: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileH
 
 /// 選んだモードと入力欄の文字から行を作る. 文字の先頭にあるキーワードは読み直さない.
 pub fn build_for_mode(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> Vec<Row> {
+    let mut rows = build_rows(mode, text, ctx, prep, file_hits);
+    distinguish_catalog_rows(&mut rows, &ctx.sources);
+    shorten_duplicate_paths(rows)
+}
+
+fn build_rows(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &[(usize, FileHit)]) -> Vec<Row> {
     // `alias`(`エイリアス`)と打つと, 自分で登録したエイリアスを先頭に並べ, その下にふつうの結果(K91. モックの1=B).
     // `alias mitsu`のように続けたら, エイリアスの中で絞って, 合うものだけ. 合うものがなければふつうの検索
     if mode == Mode::All {
@@ -801,11 +807,91 @@ pub fn build_for_mode(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_h
                 if rest.is_empty() {
                     rows.extend(build_normal(mode, text, ctx, prep, file_hits));
                 }
-                return shorten_duplicate_paths(rows);
+                return rows;
             }
         }
     }
-    shorten_duplicate_paths(build_normal(mode, text, ctx, prep, file_hits))
+    build_normal(mode, text, ctx, prep, file_hits)
+}
+
+/// 名前を先頭と末尾に分ける. 末尾がSomeなら, その前に「…」を1文字置く.
+pub fn split_display_name(name: &str, max_chars: usize) -> (&str, Option<&str>) {
+    let len = name.chars().count();
+    if len <= max_chars {
+        return (name, None);
+    }
+    if max_chars == 0 {
+        return ("", None);
+    }
+    let tail_len = 12.min(max_chars - 1);
+    let head_len = max_chars - 1 - tail_len;
+    let byte_at = |i| name.char_indices().nth(i).map_or(name.len(), |(byte, _)| byte);
+    (&name[..byte_at(head_len)], Some(&name[byte_at(len - tail_len)..]))
+}
+
+pub(crate) fn distinguish_catalog_rows(rows: &mut [Row], sources: &Sources<'_>) {
+    let mut groups = HashMap::<(Source, String), Vec<(usize, &Item)>>::new();
+    for (i, row) in rows.iter().enumerate() {
+        let Action::Item { source: source @ (Source::Bookmarks | Source::Apps), index } = row.action else { continue };
+        if let Some(it) = sources.item(source, index) {
+            groups.entry((source, row.name.to_lowercase())).or_default().push((i, it));
+        }
+    }
+    for ((source, _), group) in groups.into_iter().filter(|(_, group)| group.len() > 1) {
+        if source == Source::Bookmarks {
+            let locations: Vec<_> = group.iter().filter_map(|&(i, it)| {
+                bookmark_host_path(&it.target).map(|(host, path)| (i, host, path))
+            }).collect();
+            for &(i, host, path) in &locations {
+                if !rows[i].sub.is_empty() {
+                    rows[i].sub.push_str(" · ");
+                }
+                rows[i].sub.push_str(host);
+                if locations.iter().any(|&(j, other, _)| i != j && other.eq_ignore_ascii_case(host)) {
+                    rows[i].sub.push_str(path);
+                }
+            }
+        } else {
+            for &(i, it) in &group {
+                let folder = pathlike::split_name(&it.target).1;
+                let location = if let Some(id) = it.target.strip_prefix(r"shell:AppsFolder\") {
+                    id
+                } else if folder.is_empty() || group.iter().any(|&(j, other)| {
+                    i != j && pathlike::split_name(&other.target).1.eq_ignore_ascii_case(folder)
+                }) {
+                    &it.target
+                } else if folder.len() == 2 && folder.ends_with(':') {
+                    &it.target[..3]
+                } else {
+                    folder
+                };
+                let sub = &mut rows[i].sub;
+                if *sub == it.sub {
+                    *sub = location.to_string();
+                } else if it.sub.is_empty() {
+                    sub.push_str(" · ");
+                    sub.push_str(location);
+                } else if let Some(alias) = sub.strip_suffix(&it.sub) {
+                    *sub = format!("{alias}{location}");
+                }
+            }
+        }
+    }
+}
+
+/// ユーザー名, ポート, クエリ, フラグメントを除いてホストとパスを取り出す.
+fn bookmark_host_path(url: &str) -> Option<(&str, &str)> {
+    let (_, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host_port = authority.rsplit('@').next()?;
+    let host = if host_port.starts_with('[') {
+        &host_port[..=host_port.find(']')?]
+    } else {
+        host_port.split(':').next()?
+    };
+    let path = tail.split(['?', '#']).next()?;
+    (!host.is_empty()).then_some((host, path))
 }
 
 /// UNCのホスト名は先頭の2つの区切りと合わせて1部分にする.
@@ -828,31 +914,43 @@ fn shorten_duplicate_paths(mut rows: Vec<Row>) -> Vec<Row> {
         }
     }
     for group in groups.values().filter(|g| g.len() > 1) {
-        let first: Vec<_> = path_parts(rows[group[0]].sub.trim_end_matches('\\')).map(str::to_lowercase).collect();
-        let mut differs = vec![false; first.len()];
-        for &i in &group[1..] {
-            let mut len = 0;
-            for (j, part) in path_parts(rows[i].sub.trim_end_matches('\\')).enumerate() {
-                if j == differs.len() {
-                    differs.push(true);
-                } else if !differs[j] {
-                    differs[j] = first.get(j).is_none_or(|base| *base != part.to_lowercase());
+        let paths: Vec<Vec<_>> = group.iter().map(|&i| {
+            path_parts(rows[i].sub.trim_end_matches('\\')).map(str::to_lowercase).collect()
+        }).collect();
+        let mut depths = BTreeMap::<usize, Vec<usize>>::new();
+        for (i, parts) in paths.iter().enumerate() {
+            depths.entry(parts.len()).or_default().push(i);
+        }
+        for (depth, same_depth) in depths {
+            let first = same_depth[0];
+            let mut differs = vec![false; depth];
+            if same_depth.len() == 1 {
+                // ほかのどのパスとも区別できる最初の位置は, 最長の共通部分の直後.
+                let shared = paths.iter().enumerate().filter(|&(i, _)| i != first)
+                    .map(|(_, other)| paths[first].iter().zip(other).take_while(|(a, b)| a == b).count())
+                    .max().unwrap_or(0);
+                if let Some(part) = differs.get_mut(shared) {
+                    *part = true;
                 }
-                len = j + 1;
+            } else {
+                for &i in &same_depth[1..] {
+                    for (j, different) in differs.iter_mut().enumerate() {
+                        *different |= paths[first][j] != paths[i][j];
+                    }
+                }
+                if !differs.contains(&true) {
+                    continue;
+                }
             }
-            differs[len..].fill(true);
-        }
-        if !differs.contains(&true) {
-            continue;
-        }
-        for &i in group {
-            let row = &mut rows[i];
-            let (sub, bold) = compact_path(&row.sub, &differs);
-            if sub == row.sub && bold.is_empty() {
-                continue;
+            for i in same_depth {
+                let row = &mut rows[group[i]];
+                let (sub, bold) = compact_path(&row.sub, &differs);
+                if sub == row.sub && bold.is_empty() {
+                    continue;
+                }
+                row.sub_full_path = Some(std::mem::replace(&mut row.sub, sub));
+                row.sub_bold = bold;
             }
-            row.sub_full_path = Some(std::mem::replace(&mut row.sub, sub));
-            row.sub_bold = bold;
         }
     }
     rows
@@ -1174,6 +1272,22 @@ mod tests {
     }
 
     #[test]
+    fn display_name_omits_the_middle_and_keeps_the_last_twelve_chars() {
+        assert_eq!(
+            split_display_name("Long project review 2026-12-02.xlsx", 17),
+            ("Long", Some("6-12-02.xlsx")),
+        );
+        assert_eq!(
+            split_display_name("議事録・翌日の打ち合わせに使う資料とその修正版", 15),
+            ("議事", Some("せに使う資料とその修正版")),
+        );
+        assert_eq!(split_display_name("資料.txt", 6), ("資料.txt", None));
+        assert_eq!(split_display_name("Long name.txt", 5), ("", Some(".txt")));
+        assert_eq!(split_display_name("Long name.txt", 1), ("", Some("")));
+        assert_eq!(split_display_name("Long name.txt", 0), ("", None));
+    }
+
+    #[test]
     fn file_search_shortens_duplicate_unc_parents_and_bolds_each_difference() {
         let mut w = world();
         let paths = [
@@ -1211,7 +1325,7 @@ mod tests {
         assert_eq!(rows[0].sub_bold, [(5, 10)]);
         assert_eq!(rows[0].sub_full_path.as_deref(), Some(r"C:\Shared\First"));
         assert_eq!(rows[1].sub, r"c:\…\SECOND\Nested");
-        assert_eq!(rows[1].sub_bold, [(5, 11), (12, 18)]);
+        assert_eq!(rows[1].sub_bold, [(5, 11)]);
         assert_eq!(rows[1].sub_full_path.as_deref(), Some(r"c:\shared\SECOND\Nested"));
     }
 
@@ -1247,6 +1361,101 @@ mod tests {
         assert_eq!(rows[0], shallow);
         assert_eq!(rows[1].sub, r"C:\…\Extra");
         assert_eq!(rows[1].sub_bold, [(5, 10)]);
+    }
+
+    #[test]
+    fn a_different_depth_does_not_bold_shared_folders_in_the_other_paths() {
+        let mut w = world();
+        let paths = [
+            (r"C:\Users\me\Documents\Projects\tools", r"C:\…\tools", "tools"),
+            (r"C:\Users\me\Documents\Projects\ClientB", r"C:\…\ClientB", "ClientB"),
+            (r"C:\Users\me\Documents\Projects\ClientA", r"C:\…\ClientA", "ClientA"),
+            (r"C:\Users\me\.dotnet\tools\.store\nbgv\3.10.94\nbgv\3.10.94", r"C:\…\.dotnet\…\3.10.94", ".dotnet"),
+        ];
+        for (parent, _, _) in paths {
+            let parent = w.table.push(None, parent, true, 0);
+            w.table.push(Some(parent), "readme.txt", false, 0);
+        }
+
+        let (_, rows) = run(&w, "readme");
+        assert_eq!(rows.len(), paths.len());
+        for (full, shown, bold) in paths {
+            let row = rows.iter().find(|r| r.sub_full_path.as_deref() == Some(full)).unwrap();
+            assert_eq!(row.sub, shown);
+            let start = shown[..shown.find(bold).unwrap()].chars().count() as u32;
+            assert_eq!(row.sub_bold, [(start, start + bold.chars().count() as u32)]);
+        }
+    }
+
+    #[test]
+    fn same_bookmark_titles_show_hosts_in_the_search_log() {
+        let mut w = world();
+        w.bms = Catalog::new(vec![
+            Item::new(Kind::Bookmark, "Dashboard", "Chrome · Bookmarks bar", "https://team-a.example.com/dashboard"),
+            Item::new(Kind::Bookmark, "Dashboard", "Chrome · Bookmarks bar", "https://team-b.example.com/dashboard"),
+            Item::new(Kind::Bookmark, "Dashboard help", "Chrome · Bookmarks bar", "https://team-a.example.com/help"),
+        ]);
+        let (mode, rows) = run(&w, "dashboard");
+        assert_eq!(mode, Mode::All);
+        assert_eq!(rows.len(), 3);
+        let log = crate::searchlog::event("dashboard", crate::searchlog::Event::Left, Default::default(), &rows).unwrap();
+        let mut ranked = log.lines().skip(2);
+        assert!(ranked.next().unwrap().starts_with(r#"#1 bookmark "Dashboard" Chrome · Bookmarks bar · team-a.example.com  "#));
+        assert!(ranked.next().unwrap().starts_with(r#"#2 bookmark "Dashboard" Chrome · Bookmarks bar · team-b.example.com  "#));
+        assert_eq!(rows[2].sub, "Chrome · Bookmarks bar");
+    }
+
+    #[test]
+    fn same_bookmark_titles_and_hosts_show_paths() {
+        let mut w = world();
+        w.bms = Catalog::new(vec![
+            Item::new(Kind::Bookmark, "Dashboard", "Chrome · Bookmarks bar", "https://example.com/team-a/dashboard?view=1"),
+            Item::new(Kind::Bookmark, "DASHBOARD", "Chrome · Bookmarks bar", "https://user@EXAMPLE.COM:8443/team-b/dashboard#main"),
+            Item::new(Kind::Bookmark, "Dashboard", "Edge · Favorites bar", "https://other.example.com/dashboard"),
+        ]);
+        let (_, rows) = run_query(&w, "dashboard", Some(Mode::Bookmark));
+        let mut subtitles: Vec<_> = rows.iter().map(|r| r.sub.as_str()).collect();
+        subtitles.sort_unstable();
+        assert_eq!(subtitles, [
+            "Chrome · Bookmarks bar · EXAMPLE.COM/team-b/dashboard",
+            "Chrome · Bookmarks bar · example.com/team-a/dashboard",
+            "Edge · Favorites bar · other.example.com",
+        ]);
+    }
+
+    #[test]
+    fn same_app_names_show_the_shortcut_or_exe_folder() {
+        let mut w = world();
+        let shortcut = Item::new(Kind::App, "Editor", "Tools", r"C:\Start Menu\Programs\Tools\Editor.lnk");
+        let mut shortcut = shortcut.with_keys(&["editor-alt"]);
+        shortcut.args = r"C:\Install\Editor.exe".into();
+        w.apps = Catalog::new(vec![
+            shortcut,
+            Item::new(Kind::App, "EDITOR", r"D:\Portable", r"D:\Portable\editor.exe"),
+            Item::new(Kind::App, "Editor notes", "App", r"C:\Start Menu\Programs\Editor notes.lnk"),
+        ]);
+        let (_, rows) = run_query(&w, "editor", Some(Mode::App));
+        assert_eq!(rows.len(), 3);
+        let subtitle = |name| rows.iter().find(|r| r.name == name).unwrap().sub.as_str();
+        assert_eq!(subtitle("Editor"), r"C:\Start Menu\Programs\Tools");
+        assert_eq!(subtitle("EDITOR"), r"D:\Portable");
+        assert_eq!(subtitle("Editor notes"), "App");
+
+        let (_, rows) = run_query(&w, "editor-alt", Some(Mode::App));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sub, "editor-alt · Tools");
+    }
+
+    #[test]
+    fn same_app_names_in_one_folder_show_the_distinct_files() {
+        let mut w = world();
+        w.apps = Catalog::new(vec![
+            Item::new(Kind::App, "Editor", "Tools", r"C:\Tools\Editor.lnk"),
+            Item::new(Kind::App, "Editor", "Tools", r"C:\Tools\Editor.exe"),
+        ]);
+        let (_, rows) = run_query(&w, "editor", Some(Mode::App));
+        let subtitles: Vec<_> = rows.iter().map(|r| r.sub.as_str()).collect();
+        assert_eq!(subtitles, [r"C:\Tools\Editor.lnk", r"C:\Tools\Editor.exe"]);
     }
 
     #[test]

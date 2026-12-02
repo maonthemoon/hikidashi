@@ -6,7 +6,7 @@ use super::storage::{env, expand};
 use super::util::{from_wide, WStr};
 use hikidashi_core::appfilter;
 use hikidashi_core::catalog::{Item, Kind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::core::{Interface, PCWSTR, PWSTR};
@@ -218,10 +218,10 @@ unsafe fn pwstr_to_string(p: PWSTR) -> String {
     p.to_string().unwrap_or_default()
 }
 
-/// アプリの一覧を作る. 同じ名前は1つにまとめる(自分用のスタートメニューを優先).
+/// アプリの一覧を作る. 同じパスを複数のフォルダーから拾ったら1つにまとめる.
 pub fn build(cache: &mut LnkCache, extra_dirs: &[String]) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut seen = HashSet::new();
     for dir in start_menu_dirs() {
         let mut files = Vec::new();
         walk(&dir, 6, &mut files, &["lnk", "url", "appref-ms"]);
@@ -234,8 +234,8 @@ pub fn build(cache: &mut LnkCache, extra_dirs: &[String]) -> Vec<Item> {
             if f.strip_prefix(&dir).is_ok_and(|rel| appfilter::in_startup(&rel.to_string_lossy())) {
                 continue;
             }
-            let key = name.to_lowercase();
-            if seen.contains_key(&key) {
+            let key = f.to_string_lossy().to_lowercase();
+            if seen.contains(&key) {
                 continue;
             }
             let ext = f.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -256,7 +256,7 @@ pub fn build(cache: &mut LnkCache, extra_dirs: &[String]) -> Vec<Item> {
                 }
             }
             it.args = target;
-            seen.insert(key, items.len());
+            seen.insert(key);
             items.push(it);
         }
     }
@@ -266,8 +266,8 @@ pub fn build(cache: &mut LnkCache, extra_dirs: &[String]) -> Vec<Item> {
         walk(&dir, 0, &mut files, &["lnk", "appref-ms"]);
         for f in files {
             let name = stem(&f);
-            let key = name.to_lowercase();
-            if name.is_empty() || is_noise(&name) || seen.contains_key(&key) {
+            let key = f.to_string_lossy().to_lowercase();
+            if name.is_empty() || is_noise(&name) || seen.contains(&key) {
                 continue;
             }
             let is_lnk = f.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"));
@@ -284,31 +284,22 @@ pub fn build(cache: &mut LnkCache, extra_dirs: &[String]) -> Vec<Item> {
                 it.keys.push(exe);
             }
             it.args = target;
-            seen.insert(key, items.len());
+            seen.insert(key);
             items.push(it);
         }
     }
-    for it in store_apps() {
-        let key = it.name.to_lowercase();
-        if seen.contains_key(&key) {
-            continue;
-        }
-        seen.insert(key, items.len());
-        items.push(it);
-    }
+    items.extend(store_apps().into_iter().filter(|it| seen.insert(it.target.to_lowercase())));
     for d in extra_dirs {
         let dir = PathBuf::from(expand(d));
         let mut files = Vec::new();
         walk(&dir, 2, &mut files, &["exe", "lnk", "bat", "cmd"]);
         for f in files {
             let name = stem(&f);
-            let key = name.to_lowercase();
-            if name.is_empty() || seen.contains_key(&key) || is_noise(&name) {
+            if name.is_empty() || is_noise(&name) || !seen.insert(f.to_string_lossy().to_lowercase()) {
                 continue;
             }
             let mut it = Item::new(Kind::App, name, f.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), f.to_string_lossy());
             it.args = f.to_string_lossy().into_owned();
-            seen.insert(key, items.len());
             items.push(it);
         }
     }

@@ -78,6 +78,7 @@ fn rows_from(learn: &Learn, ctx: &Ctx, limit: usize) -> Vec<Row> {
             });
         }
     }
+    crate::router::distinguish_catalog_rows(&mut out, &ctx.sources);
     out
 }
 

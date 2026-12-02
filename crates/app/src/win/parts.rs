@@ -820,6 +820,13 @@ pub unsafe fn draw_list_item(d: &DRAWITEMSTRUCT) {
     });
 }
 
+/// 行の左端に置く選択の印.
+pub(super) fn selection_mark(hdc: HDC, r: &RECT, dpi: u32) {
+    let left = r.left + s(4, dpi);
+    let mark = RECT { left, top: r.top + s(8, dpi), right: left + s(4, dpi), bottom: r.bottom - s(8, dpi) };
+    round(hdc, &mark, s(2, dpi), None, pal().accent);
+}
+
 /// 左の区分. 選んだものは, 濃い地, 左の棒, 太字(K44)
 pub unsafe fn draw_side_item(d: &DRAWITEMSTRUCT, name: &str) {
     let r = d.rcItem;
@@ -837,8 +844,7 @@ pub unsafe fn draw_side_item(d: &DRAWITEMSTRUCT, name: &str) {
             let b = RECT { top: r.top + s(1, dpi), bottom: r.bottom - s(1, dpi), ..r };
             let border = focus.then_some((FOCUS, s(1, dpi).max(1)));
             round(hdc, &b, s(6, dpi), border, p.selected);
-            let x = r.left + s(4, dpi);
-            round(hdc, &RECT { left: x, top: b.top + s(8, dpi), right: x + s(4, dpi), bottom: b.bottom - s(8, dpi) }, s(2, dpi), None, p.accent);
+            selection_mark(hdc, &b, dpi);
         }
         let font = if sel { extra_font(&BOLD_FONT, d.hwndItem) } else { base };
         let t = RECT { left: r.left + s(16, dpi), right: r.right - s(4, dpi), ..r };
