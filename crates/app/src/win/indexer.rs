@@ -118,6 +118,7 @@ impl Shared {
 pub const WM_APP_INDEX: u32 = 0x8000 + 10;
 pub const WM_APP_APPS: u32 = 0x8000 + 11;
 pub const WM_APP_CONFIG: u32 = 0x8000 + 12;
+pub const WM_APP_STATE: u32 = 0x8000 + 13;
 
 #[derive(Clone, Copy)]
 struct Hwnd(isize);
@@ -791,22 +792,26 @@ fn apps_loop(shared: Arc<Shared>, hwnd: Hwnd) {
     }
 }
 
-/// 設定ファイルの変更を監視する(保存したらすぐ反映. K4)
+/// 設定ファイルとホットキーを保存したファイルの変更を監視する
 fn config_loop(shared: Arc<Shared>, hwnd: Hwnd) {
     let dir = storage::data_dir();
     let _ = std::fs::create_dir_all(&dir);
+    let state_path = dir.join(storage::STATE_FILE);
     let handles = watch(&[dir], false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
-    let path = storage::config_path();
-    let mtime = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let mut last = mtime(&path);
+    let paths = [storage::config_path(), state_path];
+    let mtimes = || paths.each_ref().map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    let mut last = mtimes();
     while !shared.quit.load(Ordering::Relaxed) {
         if wait_change(&handles, Duration::from_secs(2)) {
             std::thread::sleep(Duration::from_millis(200));
-            let now = mtime(&path);
-            if now != last {
-                last = now;
+            let now = mtimes();
+            if now[0] != last[0] {
                 post(hwnd, WM_APP_CONFIG);
             }
+            if now[1] != last[1] {
+                post(hwnd, WM_APP_STATE);
+            }
+            last = now;
         }
     }
     close(handles);

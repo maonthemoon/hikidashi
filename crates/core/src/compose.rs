@@ -23,6 +23,15 @@ impl Drafts {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
+    /// 検索に戻るとき, 書いた文を保存用の改行で残す
+    pub fn keep(&mut self, text: &str) {
+        self.draft = if text.trim().is_empty() { String::new() } else { text.replace('\r', "\n") };
+    }
+
+    pub fn has_draft(&self, image_count: usize) -> bool {
+        !self.draft.trim().is_empty() || image_count != 0
+    }
+
     /// 送った文を履歴の先頭に足す(同じ文は1つにする)
     pub fn push_sent(&mut self, s: &str) {
         let s = s.trim();
@@ -43,86 +52,30 @@ impl Drafts {
     }
 }
 
-/// 窓を出し直すとき, 書きかけの文と添付をまとめて選ぶ
-#[derive(Debug, Default)]
-pub enum DraftSelection {
+/// ランチャーの入力先. 書く窓を閉じたら検索に戻る
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Editor {
     #[default]
-    None,
-    Reopen,
-    All { draft: String, text_len: usize },
-}
-
-pub enum ReplaceAll {
-    TextChanged,
-    ImagePasted,
-    Backspace,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum AfterReplace {
-    KeepEditing,
-    ClearText,
     Search,
+    Writing,
 }
 
-impl DraftSelection {
-    pub fn on_hide(&mut self, draft: &str, image_count: usize) {
-        *self = if draft.trim().is_empty() && image_count == 0 { Self::None } else { Self::Reopen };
+impl Editor {
+    /// 書く窓を開き, カーソルを指定の位置か文末に置く
+    pub fn open(&mut self, text: &str, caret: Option<usize>) -> (usize, usize) {
+        *self = Self::Writing;
+        let at = caret.unwrap_or_else(|| normalize(text).encode_utf16().count());
+        (at, at)
     }
 
-    pub fn take_reopen(&mut self) -> bool {
-        if matches!(self, Self::Reopen) {
-            self.clear();
-            return true;
-        }
-        false
+    pub fn close(&mut self) {
+        *self = Self::Search;
     }
+}
 
-    pub fn select_all(&mut self, draft: String, text_len: usize) {
-        *self = Self::All { draft, text_len };
-    }
-
-    pub fn is_all(&self) -> bool {
-        matches!(self, Self::All { .. })
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::None;
-    }
-
-    /// 文と添付の全選択を解除し, 添付を残したまま続けて書く
-    pub fn keep_editing(&mut self) -> bool {
-        if !self.is_all() {
-            return false;
-        }
-        self.clear();
-        true
-    }
-
-    /// 修飾キーなしの上下キーで履歴をたどるか
-    pub fn uses_plain_history(&self, older: bool, empty: bool, recalled: bool) -> bool {
-        !self.is_all() && (recalled || (older && empty))
-    }
-
-    pub fn on_selection_changed(&mut self, range: (usize, usize), leave_empty: bool) -> bool {
-        let Self::All { text_len, .. } = self else { return false };
-        if range == (0, *text_len) && !(*text_len == 0 && leave_empty) {
-            return false;
-        }
-        self.keep_editing()
-    }
-
-    /// 全選択を置き換えたら, 元の文を履歴に移す. 戻り値があれば添付も消す
-    pub fn on_replace(&mut self, action: ReplaceAll, drafts: &mut Drafts) -> Option<AfterReplace> {
-        let Self::All { draft, .. } = self else { return None };
-        drafts.archive_draft(Some(draft));
-        self.clear();
-        Some(match action {
-            ReplaceAll::TextChanged => AfterReplace::KeepEditing,
-            ReplaceAll::ImagePasted => AfterReplace::ClearText,
-            ReplaceAll::Backspace => AfterReplace::Search,
-        })
-    }
+/// 改行を`\r`にそろえる(RichEditの段落の区切り)
+pub fn normalize(s: &str) -> String {
+    s.replace("\r\n", "\r").replace('\n', "\r")
 }
 
 /// `Ctrl+↑`/`Ctrl+↓`で送った文を呼び出す. 呼び出す前の書きかけは覚えておき, 戻ったら出す
@@ -177,90 +130,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reopens_with_text_or_images_selected() {
-        for (draft, images) in [("前の文", 0), ("", 1), ("前の文", 1)] {
-            let mut selection = DraftSelection::default();
-            selection.on_hide(draft, images);
-            assert!(selection.take_reopen());
-            selection.select_all(draft.into(), draft.encode_utf16().count());
-            assert!(selection.is_all());
-            assert!(!selection.take_reopen());
-            assert!(selection.is_all());
-            selection.on_hide(draft, images);
-            assert!(selection.take_reopen());
-        }
-    }
+    fn returns_to_search_with_draft_kept() {
+        for (text, saved, images) in [("前の文\r続き", "前の文\n続き", 0), ("", "", 1), ("前の文", "前の文", 1)] {
+            let mut editor = Editor::default();
+            let mut drafts = Drafts::default();
+            editor.open(text, None);
+            drafts.keep(text);
+            editor.close();
 
-    #[test]
-    fn empty_or_sent_draft_opens_search() {
-        let mut selection = DraftSelection::default();
-        selection.on_hide("前の文", 1);
-        selection.on_hide(" \n", 0);
-        assert!(!selection.take_reopen());
-        selection.on_hide("前の文", 1);
-        selection.clear();
-        assert!(!selection.take_reopen());
-    }
-
-    #[test]
-    fn replacing_selection_archives_draft_and_removes_attachments() {
-        for (action, after) in [
-            (ReplaceAll::TextChanged, AfterReplace::KeepEditing),
-            (ReplaceAll::ImagePasted, AfterReplace::ClearText),
-            (ReplaceAll::Backspace, AfterReplace::Search),
-        ] {
-            let mut selection = DraftSelection::default();
-            let mut drafts = Drafts { draft: "前の文\n質問".into(), ..Default::default() };
-            selection.select_all(drafts.draft.clone(), 6);
-            assert_eq!(selection.on_replace(action, &mut drafts), Some(after));
-            assert!(!selection.is_all());
-            assert!(drafts.draft.is_empty());
-            assert_eq!(Browse::default().older(&drafts.sent, "").as_deref(), Some("前の文\n質問"));
-        }
-    }
-
-    #[test]
-    fn leaving_selection_preserves_draft_and_attachments() {
-        for (draft, range, leave_empty) in [("前の文", (3, 3), false), ("", (0, 0), true)] {
-            let mut selection = DraftSelection::default();
-            let mut drafts = Drafts { draft: draft.into(), ..Default::default() };
-            let text_len = draft.encode_utf16().count();
-            selection.select_all(drafts.draft.clone(), text_len);
-            assert!(!selection.on_selection_changed((0, text_len), false));
-            assert!(selection.on_selection_changed(range, leave_empty));
-            assert!(!selection.is_all());
-            assert_eq!(selection.on_replace(ReplaceAll::TextChanged, &mut drafts), None);
-            assert_eq!(drafts.draft, draft);
+            assert_eq!(editor, Editor::Search);
+            assert!(drafts.has_draft(images));
+            assert_eq!(drafts.draft, saved);
             assert!(drafts.sent.is_empty());
         }
     }
 
     #[test]
-    fn undo_or_redo_without_a_change_keeps_everything_selected() {
-        for draft in ["前の文", ""] {
-            let mut drafts = Drafts { draft: draft.into(), ..Default::default() };
-            let mut selection = DraftSelection::default();
-            let text_len = draft.encode_utf16().count();
-            selection.select_all(draft.into(), text_len);
-
-            assert!(!selection.on_selection_changed((0, text_len), false));
-            assert!(selection.is_all());
-            assert!(drafts.sent.is_empty());
-
-            assert_eq!(selection.on_replace(ReplaceAll::TextChanged, &mut drafts), Some(AfterReplace::KeepEditing));
-            assert_eq!(drafts.sent.first().map(String::as_str), (!draft.is_empty()).then_some(draft));
+    fn opens_draft_with_caret_at_end_and_no_selection() {
+        let mut editor = Editor::default();
+        for (text, end) in [("前の文", 3), ("前の文\r\n😀", 6), ("", 0)] {
+            assert_eq!(editor.open(text, None), (end, end));
+            assert_eq!(editor, Editor::Writing);
         }
+        assert_eq!(editor.open("前の文", Some(1)), (1, 1));
     }
 
     #[test]
-    fn clicking_the_bar_preserves_full_text_selection() {
-        let mut selection = DraftSelection::default();
-        let draft = "前の文";
-        let text_len = draft.encode_utf16().count();
-        selection.select_all(draft.into(), text_len);
-
-        assert!(!selection.on_selection_changed((0, text_len), true));
-        assert!(selection.is_all());
+    fn whitespace_without_images_is_not_a_draft() {
+        let mut drafts = Drafts::default();
+        drafts.keep(" \r");
+        assert!(!drafts.has_draft(0));
+        assert!(drafts.draft.is_empty());
     }
 
     #[test]
@@ -279,33 +179,6 @@ mod tests {
         drafts.draft = "閉じた窓の文".into();
         assert!(drafts.archive_draft(None));
         assert_eq!(drafts.sent[0], "閉じた窓の文");
-    }
-
-    #[test]
-    fn selecting_only_text_or_formatting_preserves_attachments_on_edit() {
-        for (draft, text_len) in [("前の文", 3), ("", 0)] {
-            let mut drafts = Drafts { draft: draft.into(), ..Default::default() };
-            let mut selection = DraftSelection::default();
-            selection.select_all(drafts.draft.clone(), text_len);
-            assert!(selection.keep_editing());
-            assert!(!selection.on_selection_changed((0, text_len), false));
-            assert_eq!(selection.on_replace(ReplaceAll::TextChanged, &mut drafts), None);
-            assert_eq!(drafts.draft, draft);
-            assert!(drafts.sent.is_empty());
-        }
-    }
-
-    #[test]
-    fn plain_arrows_move_selection_even_in_recalled_text() {
-        let mut selection = DraftSelection::default();
-        selection.on_hide("呼び出した文", 1);
-        assert!(selection.take_reopen());
-        selection.select_all("呼び出した文".into(), 6);
-        assert!(!selection.uses_plain_history(true, false, true));
-        assert!(!selection.uses_plain_history(false, false, true));
-        assert!(selection.on_selection_changed((6, 6), false));
-        assert!(selection.uses_plain_history(true, false, true));
-        assert!(selection.uses_plain_history(false, false, true));
     }
 
     #[test]

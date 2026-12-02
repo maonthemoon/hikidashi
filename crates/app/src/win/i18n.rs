@@ -111,6 +111,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("Dark", "ダーク"),
     // キー
     ("Hotkeys", "ホットキー"),
+    ("no hotkey", "ホットキーなし"),
     ("Show the window", "窓を出す"),
     ("Open Hikidashi", "Hikidashiを開く"),
     ("Works in any app", "どのアプリからでも開きます"),

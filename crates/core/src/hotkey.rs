@@ -120,6 +120,17 @@ impl Hotkey {
     }
 }
 
+/// トレイの吹き出し. 末尾のNULを入れるため, UTF-16で127単位までにする
+pub fn tray_tip(version: &str, hotkey: Option<Hotkey>, no_hotkey: &str) -> String {
+    let label = hotkey.as_ref().map(Hotkey::format);
+    let text = format!("Hikidashi {version} ({})", label.as_deref().unwrap_or(no_hotkey));
+    let mut units = 0;
+    text.chars().take_while(|c| {
+        units += c.len_utf16();
+        units <= 127
+    }).collect()
+}
+
 /// アプリが自分で書く小さな状態のファイル(`state.txt`. 1行に`key = value`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
@@ -171,6 +182,25 @@ mod tests {
         assert!(Hotkey::parse("Alt+Space").unwrap().is_usable());
         assert!(!Hotkey::parse("A").unwrap().is_usable());
         assert!(Hotkey::parse("F13").unwrap().is_usable());
+    }
+
+    #[test]
+    fn tray_tip_shows_version_and_hotkey() {
+        assert_eq!(tray_tip("0.2.26", Hotkey::parse("alt+ctrl+space"), "no hotkey"), "Hikidashi 0.2.26 (Ctrl+Alt+Space)");
+    }
+
+    #[test]
+    fn tray_tip_uses_the_supplied_label_when_no_hotkey_is_set() {
+        assert_eq!(tray_tip("0.2.26", None, "no hotkey"), "Hikidashi 0.2.26 (no hotkey)");
+        assert_eq!(tray_tip("0.2.26", None, "ホットキーなし"), "Hikidashi 0.2.26 (ホットキーなし)");
+    }
+
+    #[test]
+    fn tray_tip_fits_with_its_null_terminator() {
+        let version = "1".repeat(116);
+        let prefix = format!("Hikidashi {version}");
+        assert_eq!(tray_tip(&version, None, "no hotkey"), format!("{prefix} "));
+        assert_eq!(tray_tip(&format!("{version}😀a"), None, "no hotkey"), prefix);
     }
 
     #[test]

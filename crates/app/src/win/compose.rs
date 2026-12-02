@@ -8,6 +8,7 @@ use super::paint::{body_face, font};
 use super::system::pick_font;
 use super::theme::*;
 use super::util::{rgb, wide};
+use hikidashi_core::compose::normalize;
 use hikidashi_core::markdown::{self, Block, Inline, Line};
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -86,8 +87,6 @@ pub struct Compose {
     pub hwnd: HWND,
     /// 整えるときに元に戻す(Ctrl+Z)の記録を止めるため
     doc: Option<ITextDocument>,
-    /// 書く窓を出している
-    pub active: bool,
     /// 日本語入力で変換している間は整えない
     pub ime: bool,
     pub hide_marks: bool,
@@ -177,7 +176,7 @@ impl Compose {
             let dc = GetDC(Some(hwnd));
             let dc_dpi = GetDeviceCaps(Some(dc), LOGPIXELSY).max(1);
             ReleaseDC(Some(hwnd), dc);
-            Some(Compose { hwnd, doc, active: false, ime: false, hide_marks: true, shown: None, lines: vec![], keys: vec![], env: (0, false, false), dry: std::cell::Cell::new(false), dpi: 96, dc_dpi })
+            Some(Compose { hwnd, doc, ime: false, hide_marks: true, shown: None, lines: vec![], keys: vec![], env: (0, false, false), dry: std::cell::Cell::new(false), dpi: 96, dc_dpi })
         }
     }
 
@@ -789,9 +788,4 @@ pub fn paint_decos(hwnd: HWND) {
             ReleaseDC(Some(hwnd), dc);
         }
     });
-}
-
-/// 改行を`\r`にそろえる(RichEditの段落の区切り)
-pub fn normalize(s: &str) -> String {
-    s.replace("\r\n", "\r").replace('\n', "\r")
 }

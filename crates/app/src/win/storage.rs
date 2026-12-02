@@ -153,12 +153,14 @@ fn real_paths(c: &mut Config) {
     }
 }
 
+pub const STATE_FILE: &str = "state.txt";
+
 pub fn load_state() -> State {
-    read("state.txt").map(|s| State::parse(&s)).unwrap_or_default()
+    read(STATE_FILE).map(|s| State::parse(&s)).unwrap_or_default()
 }
 
 pub fn save_state(s: &State) {
-    write("state.txt", &s.to_text());
+    write(STATE_FILE, &s.to_text());
 }
 
 pub fn load_learn() -> Learn {

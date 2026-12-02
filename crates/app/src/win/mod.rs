@@ -38,12 +38,12 @@ use hikidashi_core::scripts::{self as cscripts, RunOutcome, Script};
 use hikidashi_core::selection::{self as csel, Picked};
 use hikidashi_core::catalog::{Catalog, Item, Kind};
 use hikidashi_core::attach::{self as cattach, Image, Paste};
-use hikidashi_core::compose::{AfterReplace, Browse, DraftSelection, Drafts, ReplaceAll};
+use hikidashi_core::compose::{normalize, Browse, Drafts, Editor};
 use hikidashi_core::markdown::{self, NewLine};
 use hikidashi_core::config::{self, Config, KeyAction, KEY_ALT, KEY_CTRL, KEY_SHIFT};
 use hikidashi_core::files::FileTable;
 use hikidashi_core::help;
-use hikidashi_core::hotkey::{Hotkey, State, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use hikidashi_core::hotkey::{tray_tip, Hotkey, State, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use hikidashi_core::kill::{self, ExplorerAction};
 use hikidashi_core::learn::{History, Learn};
 use hikidashi_core::migemo::Dict;
@@ -71,7 +71,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::RichEdit::{EN_REQUESTRESIZE, EN_SELCHANGE, REQRESIZE};
 use windows::Win32::UI::Controls::{EM_GETRECT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, HOVER_DEFAULT, NMHDR, WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_CANCEL, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_RIGHT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_CANCEL, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_INSERT, VK_LEFT, VK_RIGHT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -220,6 +220,7 @@ pub struct App {
     pub capture: bool,
     pub message: Option<(String, bool)>,
     hotkey: Option<Hotkey>,
+    tray_tip: Option<String>,
     pub glow: Option<Instant>,
     animations: bool,
     pub dpi: u32,
@@ -237,7 +238,7 @@ pub struct App {
     pub compose: Option<compose::Compose>,
     /// 書きかけと送った文
     drafts: Drafts,
-    draft_selection: DraftSelection,
+    editor: Editor,
     browse: Browse,
     /// 呼び出して書く窓に入れた文(これと同じ間は, 呼び出しを続ける)
     recalled: String,
@@ -782,6 +783,12 @@ impl App {
                 }
             }
         }
+        if !self.capture && self.compose.is_some() && self.drafts.has_draft(self.images.len()) && self.mode == Mode::All && self.edit_text().is_empty() {
+            let k = self.config.keys.label(KeyAction::Write);
+            if !k.is_empty() {
+                return Some((format!("Draft kept. {k} to continue writing"), false));
+            }
+        }
         let st = self.shared.status.lock().unwrap();
         let parts: Vec<&str> = st.iter().filter(|s| !s.is_empty()).map(String::as_str).collect();
         if !parts.is_empty() {
@@ -789,12 +796,6 @@ impl App {
         }
         if self.capture {
             return Some(("Esc to cancel".into(), false));
-        }
-        if self.compose.is_some() && !self.drafts.draft.trim().is_empty() && self.mode == Mode::All && self.edit_text().is_empty() {
-            let k = self.config.keys.label(KeyAction::Write);
-            if !k.is_empty() {
-                return Some((format!("Draft kept. {k} to continue writing"), false));
-            }
         }
         None
     }
@@ -941,14 +942,8 @@ impl App {
             self.load_favicons();
         }
         self.history.reset();
-        if self.draft_selection.take_reopen() && select_all {
-            let draft = self.drafts.draft.clone();
-            self.enter_compose(draft.clone(), None);
-            if let Some(c) = &self.compose {
-                let text_len = c.text().encode_utf16().count();
-                c.set_sel(0, text_len);
-                self.draft_selection.select_all(draft, text_len);
-            }
+        if !self.visible() && !self.composing() && !self.capture && self.drafts.has_draft(self.images.len()) {
+            storage::log("compose: draft kept, showing search");
         }
         // 印(モード)は付けたまま出す(K74. K51では外していた). 文字は全選択で残るので, 打てばその印のまま続き,
         // `Backspace`1回で文字と印が両方消える
@@ -1006,17 +1001,7 @@ impl App {
         self.message = None;
         if self.composing() {
             self.save_draft();
-            self.draft_selection.on_hide(&self.drafts.draft, self.images.len());
-        }
-        if let Some(c) = &mut self.compose {
-            if c.active {
-                c.active = false;
-                let ch = c.hwnd;
-                unsafe {
-                    let _ = ShowWindow(ch, SW_HIDE);
-                    let _ = ShowWindow(self.edit, SW_SHOW);
-                }
-            }
+            self.close_compose();
         }
         if self.capture {
             self.end_capture(false);
@@ -1038,12 +1023,17 @@ impl App {
     }
 
     fn focus_compose(&self) {
-        if let Some(c) = &self.compose {
-            unsafe {
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = SetFocus(Some(c.hwnd));
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        self.focus_input();
+    }
+
+    fn focus_input(&self) {
+        let target = self.compose.as_ref().filter(|_| self.composing()).map_or(self.edit, |c| c.hwnd);
+        unsafe {
+            let _ = SetFocus(Some(target));
         }
     }
 
@@ -1144,6 +1134,7 @@ impl App {
 
     fn reload_config(&mut self) {
         let (cfg, err) = storage::load_config();
+        self.sync_tray_tip(false);
         if cfg.ui.mode_buttons != self.config.ui.mode_buttons || cfg.prefix != self.config.prefix {
             self.remove_mode_ring();
         }
@@ -1477,11 +1468,7 @@ impl App {
         if self.composing() {
             if down {
                 // 帯をクリックしたときも, 続けて書けるようRichEditに戻す
-                if let Some(c) = &self.compose {
-                    unsafe { let _ = SetFocus(Some(c.hwnd)); }
-                }
-            } else {
-                self.compose_selection_moved(true);
+                self.focus_input();
             }
             return;
         }
@@ -1841,7 +1828,7 @@ impl App {
     // ---- 長い質問を書く窓(K22) ----
 
     pub fn composing(&self) -> bool {
-        self.compose.as_ref().is_some_and(|c| c.active)
+        self.editor == Editor::Writing
     }
 
     /// 書く窓にする. `caret`がNoneなら最後にカーソルを置く
@@ -1852,13 +1839,11 @@ impl App {
         let dpi = self.dpi;
         let hide_marks = self.config.chatgpt.hide_marks;
         let Some(c) = &mut self.compose else { return };
-        self.draft_selection.clear();
         c.hide_marks = hide_marks;
         c.set_font_dpi(dpi);
         c.set_text(&text);
-        let n = caret.unwrap_or_else(|| compose::normalize(&text).encode_utf16().count());
-        c.set_sel(n, n);
-        c.active = true;
+        let (start, end) = self.editor.open(&text, caret);
+        c.set_sel(start, end);
         let ch = c.hwnd;
         self.browse.reset();
         self.menu = None;
@@ -1880,46 +1865,58 @@ impl App {
     /// `c `(K24): 書く窓にする. 続きの文字がなければ書きかけを開き, あれば前の書きかけを履歴に移してその文字から書く
     fn start_chatgpt(&mut self, rest: &str) {
         if rest.trim().is_empty() {
-            let d = self.drafts.draft.clone();
-            self.enter_compose(d, None);
+            self.open_draft();
         } else {
             self.keep_old_draft();
             self.enter_compose(rest.trim_end().to_string(), None);
         }
     }
 
+    fn open_draft(&mut self) {
+        let kept = self.drafts.has_draft(self.images.len());
+        self.enter_compose(self.drafts.draft.clone(), None);
+        if kept {
+            if let Some(c) = &self.compose {
+                storage::log(&format!("compose: opened the draft ({} chars, {} images)", c.chars(), self.images.len()));
+            }
+        }
+    }
+
     /// 書く窓から検索に戻る. 書きかけは残す
     fn leave_compose(&mut self) {
-        self.draft_selection.clear();
         self.save_draft();
-        let Some(c) = &mut self.compose else { return };
-        c.active = false;
-        let ch = c.hwnd;
-        unsafe {
-            let _ = ShowWindow(ch, SW_HIDE);
-            let _ = ShowWindow(self.edit, SW_SHOW);
-            let _ = SetFocus(Some(self.edit));
-        }
+        self.close_compose();
+        self.focus_input();
         self.refresh();
+    }
+
+    fn close_compose(&mut self) {
+        let Some(c) = &self.compose else { return };
+        self.editor.close();
+        unsafe {
+            let _ = ShowWindow(c.hwnd, SW_HIDE);
+            let _ = ShowWindow(self.edit, SW_SHOW);
+        }
     }
 
     /// 書く窓の書きかけを覚えてファイルに書く(閉じたときなど)
     fn save_draft(&mut self) {
-        let Some(c) = &self.compose else { return };
-        if !c.active {
+        if !self.composing() {
             return;
         }
-        let t = c.text();
-        self.drafts.draft = if t.trim().is_empty() { String::new() } else { t.replace('\r', "\n") };
+        let Some(c) = &self.compose else { return };
+        self.drafts.keep(&c.text());
         storage::save_drafts(&self.drafts);
     }
 
     /// 新しく書き始めるとき, 前の書きかけは`Ctrl+↑`で呼び出せるように履歴に移す
     fn keep_old_draft(&mut self) {
-        let current = self.compose.as_ref().filter(|c| c.active).map(|c| c.text().replace('\r', "\n"));
+        let current = self.compose.as_ref().filter(|_| self.composing()).map(|c| c.text().replace('\r', "\n"));
         if self.drafts.archive_draft(current.as_deref()) {
             storage::save_drafts(&self.drafts);
         }
+        // 別の文を書き始めるとき, 前の書きかけに付けた画像を新しい文へ移さない
+        self.images.clear();
     }
 
     /// 検索の入力欄に画像や2行以上の文を貼ったら, 書く窓にする. 処理したらtrue
@@ -1967,7 +1964,7 @@ impl App {
         let (s, e) = ((s as usize).min(units.len()), (e as usize).min(units.len()));
         let before = String::from_utf16_lossy(&units[..s.min(e)]);
         let after = String::from_utf16_lossy(&units[e.max(s)..]);
-        let pasted = compose::normalize(body);
+        let pasted = normalize(body);
         let caret = before.encode_utf16().count() + pasted.encode_utf16().count();
         self.keep_old_draft();
         self.enter_compose(format!("{before}{pasted}{after}"), Some(caret));
@@ -2020,19 +2017,13 @@ impl App {
         let text = std::mem::take(&mut self.restyle_text);
         self.restyle_sel = false;
         let Some(c) = &self.compose else { return };
-        if !c.active || c.ime {
+        if !self.composing() || c.ime {
             return;
         }
         // カーソルが同じ行の中で動いただけなら整え直さない
         if text || c.caret_moved_line() {
             self.compose_sync();
         }
-    }
-
-    /// RichEditで入力されたか, 貼り付けや改行で選んだ文字を置き換えた
-    fn compose_text_replaced(&mut self) {
-        self.replace_selected_draft(ReplaceAll::TextChanged);
-        self.compose_changed();
     }
 
     /// 書く窓の文字が変わったので整え直す
@@ -2049,46 +2040,6 @@ impl App {
             }
         }
         self.schedule_restyle(true);
-    }
-
-    fn replace_selected_draft(&mut self, action: ReplaceAll) -> bool {
-        let Some(after) = self.draft_selection.on_replace(action, &mut self.drafts) else { return false };
-        self.images.clear();
-        if after != AfterReplace::KeepEditing {
-            if let Some(c) = &mut self.compose {
-                c.set_text("");
-            }
-            self.browse.reset();
-        }
-        if after == AfterReplace::Search {
-            self.leave_compose();
-        } else {
-            storage::save_drafts(&self.drafts);
-            if after == AfterReplace::ClearText {
-                self.schedule_restyle(true);
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
-        true
-    }
-
-    fn compose_selection_moved(&mut self, leave_empty: bool) {
-        let Some(c) = self.compose.as_ref().filter(|c| c.active && self.draft_selection.is_all()) else { return };
-        if self.draft_selection.on_selection_changed(c.sel(), leave_empty) {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
-    }
-
-    fn compose_keep_editing(&mut self) {
-        if self.draft_selection.keep_editing() {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
     }
 
     /// 書く窓の窓の高さ. ランチャーと同じ幅で, 中身に合わせて下に伸び, 画面の高さの6割で止まる(Q6のA)
@@ -2150,29 +2101,22 @@ impl App {
             }
             // 空なら↑だけでも前に送った文を呼び出す. 呼び出した文のままなら, 続けて↑でさらに前, ↓で戻る(検索の入力欄のJ5と同じ)
             v if (v == VK_UP.0 || v == VK_DOWN.0) && !shift
-                && self.draft_selection.uses_plain_history(v == VK_UP.0, empty, self.recalled_unchanged()) =>
+                && ((v == VK_UP.0 && empty) || self.recalled_unchanged()) =>
             {
                 self.compose_history(v == VK_UP.0);
                 true
             }
             v if v == VK_TAB.0 && !ctrl => self.compose_indent(shift),
             // 最後に添付した画像を外す
-            v if v == VK_BACK.0 && ctrl && shift && (!self.images.is_empty() || self.draft_selection.is_all()) => {
+            v if v == VK_BACK.0 && ctrl && shift && !self.images.is_empty() => {
                 self.images.pop();
                 self.message = None;
                 self.layout();
                 true
             }
-            // 全部選んだ形でBackspaceなら, 文と画像を消して検索に戻る
-            v if v == VK_BACK.0 && !ctrl && self.replace_selected_draft(ReplaceAll::Backspace) => true,
             // 空でBackspaceなら検索に戻る
             v if v == VK_BACK.0 && !ctrl && empty => {
                 self.leave_compose();
-                true
-            }
-            // 画像だけを選んでいるときは, DeleteでRichEditの文字が変わらない
-            v if v == VK_DELETE.0 && empty && self.draft_selection.is_all() => {
-                self.compose_text_replaced();
                 true
             }
             v if ctrl && v == b'B' as u16 => {
@@ -2194,11 +2138,7 @@ impl App {
             v if ctrl && ((0x30..=0x5A).contains(&v) || (0xBA..=0xC0).contains(&v) || (0xDB..=0xDE).contains(&v)) => {
                 match v as u8 {
                     b'A' if shift => true,
-                    b'A' | b'X' => {
-                        self.compose_keep_editing();
-                        false
-                    }
-                    b'C' | b'Z' | b'Y' => false,
+                    b'A' | b'C' | b'X' | b'Z' | b'Y' => false,
                     _ => true,
                 }
             }
@@ -2237,7 +2177,7 @@ impl App {
             }
             NewLine::Plain => c.replace_sel("\r"),
         }
-        self.compose_text_replaced();
+        self.compose_changed();
     }
 
     /// Tab, Shift+Tab: 箇条書きの行を字下げする. 箇条書きでなければTabはそのまま入れる
@@ -2249,8 +2189,6 @@ impl App {
         if !markdown::is_list_line(&whole) {
             return outdent;
         }
-        self.compose_keep_editing();
-        let Some(c) = &self.compose else { return false };
         if outdent {
             let k = whole.chars().take(2).take_while(|ch| *ch == ' ').count();
             if k == 0 {
@@ -2270,7 +2208,6 @@ impl App {
 
     /// Ctrl+B, Ctrl+I: 選んだ文字を`**`や`*`で囲む
     fn compose_wrap(&mut self, m: &str) {
-        self.compose_keep_editing();
         let Some(c) = &self.compose else { return };
         let (a, b) = c.sel();
         let units: Vec<u16> = c.text().encode_utf16().collect();
@@ -2284,14 +2221,14 @@ impl App {
     /// 貼り付けは字だけにする(書式は入れない). 文字のない画像と, 画像のファイルは添付にする
     fn compose_paste(&mut self) {
         match clipboard::paste_kind(self.hwnd) {
-            Paste::Files(f) => return self.attach_files(&f, true),
+            Paste::Files(f) => return self.attach_files(&f),
             Paste::Image => return self.attach_clipboard_image(),
             Paste::Text => {}
         }
         let Some(t) = actions::clipboard_text(self.hwnd) else { return };
         let Some(c) = &self.compose else { return };
         c.replace_sel(&t);
-        self.compose_text_replaced();
+        self.compose_changed();
     }
 
     /// 添付の結果を下の帯に出す
@@ -2302,12 +2239,11 @@ impl App {
 
     /// クリップボードの画像を添付する
     fn attach_clipboard_image(&mut self) {
-        if !self.draft_selection.is_all() && cattach::room(self.images.len()) == 0 {
+        if cattach::room(self.images.len()) == 0 {
             return self.attached(Some(format!("Up to {} images", cattach::MAX_IMAGES)));
         }
         match self.read_clipboard_attachment() {
             Ok(img) => {
-                self.replace_selected_draft(ReplaceAll::ImagePasted);
                 self.images.push(img);
                 self.attached(None);
             }
@@ -2331,24 +2267,19 @@ impl App {
     }
 
     /// 画像のファイルを添付する(貼り付けと, 落としたファイル). 画像でないものは除く
-    fn attach_files(&mut self, paths: &[String], pasted: bool) {
+    fn attach_files(&mut self, paths: &[String]) {
         let imgs: Vec<&String> = paths.iter().filter(|p| cattach::is_image_path(p)).collect();
         if imgs.is_empty() {
             return self.attached(Some("Only images (png, jpg, gif, webp) can be attached".into()));
         }
         let mut msg = None;
         for p in imgs {
-            if !(pasted && self.draft_selection.is_all()) && cattach::room(self.images.len()) == 0 {
+            if cattach::room(self.images.len()) == 0 {
                 msg = Some(format!("Up to {} images", cattach::MAX_IMAGES));
                 break;
             }
             match Self::load_attachment_file(p) {
-                Ok(img) => {
-                    if pasted {
-                        self.replace_selected_draft(ReplaceAll::ImagePasted);
-                    }
-                    self.images.push(img);
-                }
+                Ok(img) => self.images.push(img),
                 Err(e) => msg = Some(e),
             }
         }
@@ -2360,7 +2291,7 @@ impl App {
         if !self.composing() || paths.is_empty() {
             return;
         }
-        self.attach_files(&paths, false);
+        self.attach_files(&paths);
         // 落としたあとは続けて書けるよう, 書く窓を前に出す(K63)
         self.focus_compose();
     }
@@ -2377,9 +2308,8 @@ impl App {
         let r = if older { self.browse.older(&self.drafts.sent, &cur) } else { self.browse.newer(&self.drafts.sent) };
         storage::log(&format!("compose: Ctrl+{} ({} sent kept, found: {})", if older { "Up" } else { "Down" }, self.drafts.sent.len(), r.is_some()));
         let Some(t) = r else { return };
-        self.draft_selection.clear();
         c.set_text(&t);
-        self.recalled = compose::normalize(&t);
+        self.recalled = normalize(&t);
         let n = self.recalled.encode_utf16().count();
         c.set_sel(n, n);
         self.schedule_restyle(true);
@@ -2401,7 +2331,6 @@ impl App {
         };
         match sent {
             Ok(()) => {
-                self.draft_selection.clear();
                 self.drafts.push_sent(&q);
                 self.images.clear();
                 self.drafts.draft.clear();
@@ -2409,14 +2338,9 @@ impl App {
                 self.browse.reset();
                 if let Some(c) = &mut self.compose {
                     c.set_text("");
-                    c.active = false;
-                    let ch = c.hwnd;
-                    unsafe {
-                        let _ = ShowWindow(ch, SW_HIDE);
-                        let _ = ShowWindow(self.edit, SW_SHOW);
-                        let _ = SetFocus(Some(self.edit));
-                    }
                 }
+                self.close_compose();
+                self.focus_input();
                 self.hide();
             }
             Err(e) => self.fail(e),
@@ -2452,6 +2376,33 @@ impl App {
 
     // ---- ホットキーの登録(A1) ----
 
+    fn register_main_hotkey(&mut self, hotkey: Option<Hotkey>) {
+        if hotkey.is_some() && hotkey == self.sel_hotkey && self.sel_registered {
+            system::unregister_hotkey_id(self.hwnd, system::HOTKEY_SELECTION_ID);
+            self.sel_registered = false;
+        }
+        self.hotkey = hotkey.filter(|&h| system::register_hotkey(self.hwnd, h));
+    }
+
+    fn reload_hotkey(&mut self) {
+        let saved = storage::load_state().hotkey;
+        if saved == self.state.hotkey {
+            return;
+        }
+        let hotkey = saved.as_deref().and_then(Hotkey::parse);
+        self.state.hotkey = saved;
+        if self.capture {
+            self.hotkey = hotkey;
+            return;
+        }
+        if self.hotkey.is_some() {
+            system::unregister_hotkey(self.hwnd);
+        }
+        self.register_main_hotkey(hotkey);
+        settings::set_hotkey(&self.hotkey.map(|h| h.format()).unwrap_or_default());
+        self.reload_config();
+    }
+
     /// ホットキーを登録しなおす. `selection`なら選んだ文字で開くホットキー, でなければメインのホットキー
     fn start_capture(&mut self, selection: bool) {
         self.remove_mode_ring();
@@ -2484,11 +2435,12 @@ impl App {
         if !keep_message {
             self.message = None;
         }
-        if let Some(h) = self.hotkey {
-            system::register_hotkey(self.hwnd, h);
-        }
+        let hotkey = self.hotkey.or_else(|| self.state.hotkey.as_deref().and_then(Hotkey::parse));
+        self.register_main_hotkey(hotkey);
         self.capture_sel = false;
         self.apply_selection_hotkey();
+        settings::set_hotkey(&self.hotkey.map(|h| h.format()).unwrap_or_default());
+        self.sync_tray_tip(false);
         set_cue(self.edit, CUE_SEARCH);
         self.layout();
     }
@@ -2537,6 +2489,7 @@ impl App {
             self.capture = false;
             self.message = Some((format!("Hotkey set: {}", h.format()), false));
             settings::set_hotkey(&h.format());
+            self.sync_tray_tip(false);
             set_cue(self.edit, CUE_SEARCH);
             self.layout();
             if !self.state.autostart_asked {
@@ -2753,8 +2706,7 @@ impl App {
             // 改行して書く窓にする(K22). RichEditを作れなかったときは, 前の版と同じくすぐChatGPTに送る
             Some(KeyAction::Write) if self.compose.is_some() => {
                 if q.is_empty() {
-                    let d = self.drafts.draft.clone();
-                    self.enter_compose(d, None);
+                    self.open_draft();
                 } else {
                     self.keep_old_draft();
                     self.enter_compose(format!("{}\r", text.trim_end()), None);
@@ -3364,6 +3316,20 @@ impl App {
         }
     }
 
+    fn sync_tray_tip(&mut self, add: bool) {
+        let tip = tray_tip(env!("CARGO_PKG_VERSION"), self.hotkey, &i18n::tr("no hotkey"));
+        let changed = self.tray_tip.as_ref() != Some(&tip);
+        let written = if add {
+            system::tray_add(self.hwnd, &tip)
+        } else {
+            changed && system::tray_modify_tip(self.hwnd, &tip)
+        };
+        if written && changed {
+            storage::log(&format!("tray: tip \"{tip}\""));
+            self.tray_tip = Some(tip);
+        }
+    }
+
     fn tray_menu(&mut self) {
         unsafe {
             let Ok(m) = CreatePopupMenu() else { return };
@@ -3463,6 +3429,7 @@ impl App {
         let text = h.map(|h| h.format()).unwrap_or_default();
         // 今のファイルを読み直して, ホットキーだけ変えて書く. 書き間違いのあるファイルは, 初期値で置き換えないよう書かない
         let (mut cfg, err) = storage::load_config();
+        self.sync_tray_tip(false);
         if let Some(e) = err {
             self.fail(format!("Fix config.toml first: {}", e.0));
             return;
@@ -3910,16 +3877,14 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
+                let activation = loword(wparam.0) as u32;
+                if matches!(activation, WA_ACTIVE | WA_CLICKACTIVE) && app.visible() {
+                    app.focus_input();
+                    return Some(LRESULT(0));
+                }
                 let to = HWND(lparam.0 as *mut _);
                 let to = if to.is_invalid() { unsafe { GetForegroundWindow() } } else { to };
-                if app.composing() {
-                    // 書く窓は出したまま, 添付の選択色を前面かどうかに合わせる
-                    if app.draft_selection.is_all() {
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
-                    }
-                } else if loword(wparam.0) as u32 == WA_INACTIVE && app.visible()
+                if activation == WA_INACTIVE && !app.composing() && app.visible()
                     && !app.mode_ring.as_ref().is_some_and(|ring| to == ring.hwnd)
                 {
                     // 検索の窓は, ほかの窓をクリックしたら隠す(A3)
@@ -3978,7 +3943,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             WM_COMMAND => {
                 if app.compose.as_ref().is_some_and(|c| HWND(lparam.0 as *mut _) == c.hwnd) && hiword(wparam.0) as u32 == EN_CHANGE {
                     if app.composing() {
-                        app.compose_text_replaced();
+                        app.compose_changed();
                     }
                     return Some(LRESULT(0));
                 }
@@ -4098,6 +4063,10 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 app.reload_config();
                 Some(LRESULT(0))
             }
+            indexer::WM_APP_STATE => {
+                app.reload_hotkey();
+                Some(LRESULT(0))
+            }
             system::WM_APP_TRAY => {
                 match loword(lparam.0 as usize) as u32 {
                     WM_LBUTTONUP => app.show(),
@@ -4120,6 +4089,10 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             }
             WM_APP_ASK_AUTOSTART => {
                 let on = system::message_box_yes_no(hwnd, "Start Hikidashi when Windows starts?\nYou can change this later from the tray icon.", "Hikidashi");
+                // Appを借りたまま質問している間はWM_ACTIVATEで入力欄に戻せない
+                if app.visible() && unsafe { GetForegroundWindow() } == hwnd {
+                    app.focus_input();
+                }
                 system::set_autostart(on, &app.exe_path);
                 Some(LRESULT(0))
             }
@@ -4138,6 +4111,8 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     theme::set_theme(&app.config.ui.theme);
                     app.sync_theme();
                 }
+                i18n::set_language(&app.config.ui.language);
+                app.sync_tray_tip(false);
                 None
             }
             WM_DPICHANGED => {
@@ -4146,7 +4121,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             m if m == app.taskbar_msg && m != 0 => {
-                system::tray_add(hwnd);
+                app.sync_tray_tip(true);
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
@@ -4386,24 +4361,7 @@ fn compose_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id:
         WM_DROPFILES => return on_drop(wparam),
         _ => {}
     }
-    let undo_or_redo = match msg {
-        WM_KEYDOWN => matches!(wparam.0 as u8, b'Z' | b'Y') && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 },
-        WM_CHAR => matches!(wparam.0, 0x1A | 0x19), // Ctrl+Z, Ctrl+Yの制御文字
-        _ => false,
-    };
-    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-    // 打ち替えに伴う選択の通知はEN_CHANGEより先に来ることがある. RichEditの処理が済んでから選択を調べる
-    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
-        with_app(|app| app.compose_selection_moved(true));
-    } else if undo_or_redo {
-        with_app(|app| app.compose_selection_moved(false));
-    } else if msg == WM_KEYDOWN {
-        let vk = wparam.0 as u16;
-        if [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT].iter().any(|k| k.0 == vk) {
-            with_app(|app| app.compose_selection_moved(vk == VK_LEFT.0 || vk == VK_RIGHT.0));
-        }
-    }
-    result
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 /// 窓(書く窓の中を含む)にファイルを落とした. 書く窓なら画像を添付にする
@@ -4704,7 +4662,8 @@ pub fn run() {
         confirm: None,
         capture: false,
         message: None,
-        hotkey,
+        hotkey: None,
+        tray_tip: None,
         glow: None,
         animations,
         dpi: 0,
@@ -4718,7 +4677,7 @@ pub fn run() {
         exe_path,
         compose,
         drafts: storage::load_drafts(),
-        draft_selection: DraftSelection::default(),
+        editor: Editor::default(),
         browse: Browse::default(),
         recalled: String::new(),
         compose_h: 0,
@@ -4729,7 +4688,8 @@ pub fn run() {
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|app| {
         app.set_dpi(96);
-        system::tray_add(hwnd);
+        app.register_main_hotkey(hotkey);
+        app.sync_tray_tip(true);
         // フォルダーを移したときは, 自動起動の登録先を今の場所に直す
         system::fix_autostart(&app.exe_path);
         std::thread::spawn(storage::remove_old_copy);
@@ -4740,8 +4700,8 @@ pub fn run() {
         app.icons.start(hwnd);
         app.reload_bookmarks();
         app.sync_clip_listener();
-        match app.hotkey {
-            Some(h) if system::register_hotkey(hwnd, h) => {
+        match hotkey {
+            Some(_) if app.hotkey.is_some() => {
                 if updated {
                     app.message = Some(("Hikidashi was updated".into(), false));
                 }

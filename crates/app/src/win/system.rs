@@ -11,7 +11,7 @@ use windows::Win32::System::Registry::{RegCloseKey, RegDeleteValueW, RegOpenKeyE
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetOpenStatus};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
-use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, IDI_APPLICATION};
 
 pub const WM_APP_TRAY: u32 = 0x8000 + 1;
@@ -29,20 +29,29 @@ pub fn app_icon() -> HICON {
 }
 
 fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
-    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    d.uCallbackMessage = WM_APP_TRAY;
-    d.hIcon = app_icon();
-    // ポインターを置いたときの文字. 版も出す(K65. wakudoriと同じ). 例: `Hikidashi 0.2.3`
-    let tip = wide(&format!("Hikidashi {}", env!("CARGO_PKG_VERSION")));
-    d.szTip[..tip.len()].copy_from_slice(&tip);
+    NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
+}
+
+fn tray_data_with_tip(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
+    let mut d = tray_data(hwnd);
+    d.uFlags = NIF_TIP;
+    let text_len = d.szTip.len() - 1;
+    for (slot, unit) in d.szTip[..text_len].iter_mut().zip(tip.encode_utf16()) {
+        *slot = unit;
+    }
     d
 }
 
-pub fn tray_add(hwnd: HWND) {
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd));
-    }
+pub fn tray_add(hwnd: HWND, tip: &str) -> bool {
+    let mut d = tray_data_with_tip(hwnd, tip);
+    d.uFlags |= NIF_ICON | NIF_MESSAGE;
+    d.uCallbackMessage = WM_APP_TRAY;
+    d.hIcon = app_icon();
+    unsafe { Shell_NotifyIconW(NIM_ADD, &d).as_bool() }
+}
+
+pub fn tray_modify_tip(hwnd: HWND, tip: &str) -> bool {
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &tray_data_with_tip(hwnd, tip)).as_bool() }
 }
 
 pub fn tray_remove(hwnd: HWND) {
