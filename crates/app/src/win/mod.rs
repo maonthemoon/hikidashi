@@ -2,7 +2,6 @@
 
 mod actions;
 mod apps;
-mod attach;
 mod clipboard;
 mod compose;
 mod dark;
@@ -37,8 +36,7 @@ use hikidashi_core::snapshot::{SnapRow, Snapshots};
 use hikidashi_core::scripts::{self as cscripts, RunOutcome, Script};
 use hikidashi_core::selection::{self as csel, Picked};
 use hikidashi_core::catalog::{Catalog, Item, Kind};
-use hikidashi_core::attach::{self as cattach, Image, Paste};
-use hikidashi_core::compose::{normalize, Browse, Drafts, Editor};
+use hikidashi_core::compose::{normalize, question_text, Browse, Drafts, Editor};
 use hikidashi_core::markdown::{self, NewLine};
 use hikidashi_core::config::{self, Config, KeyAction, KEY_ALT, KEY_CTRL, KEY_SHIFT};
 use hikidashi_core::files::FileTable;
@@ -245,7 +243,6 @@ pub struct App {
     /// 書く窓の中身の高さ(EN_REQUESTRESIZE)
     compose_h: i32,
     /// 書く窓に添付した画像(メモリだけ. 書く窓を閉じても書きかけと一緒に残し, 送ったら消す)
-    pub images: Vec<Image>,
     /// 選んだ文字で開くホットキー(設定の`[hotkeys] selection`)と, 登録できているか
     sel_hotkey: Option<Hotkey>,
     sel_registered: bool,
@@ -782,7 +779,7 @@ impl App {
                 }
             }
         }
-        if !self.capture && self.compose.is_some() && self.drafts.has_draft(self.images.len()) && self.mode == Mode::All && self.edit_text().is_empty() {
+        if !self.capture && self.compose.is_some() && self.drafts.has_draft() && self.mode == Mode::All && self.edit_text().is_empty() {
             let k = self.config.keys.label(KeyAction::Write);
             if !k.is_empty() {
                 return Some((format!("Draft kept. {k} to continue writing"), false));
@@ -960,7 +957,7 @@ impl App {
             self.load_favicons();
         }
         self.history.reset();
-        if !self.visible() && !self.composing() && !self.capture && self.drafts.has_draft(self.images.len()) {
+        if !self.visible() && !self.composing() && !self.capture && self.drafts.has_draft() {
             storage::log("compose: draft kept, showing search");
         }
         // 印(モード)は付けたまま出す(K74. K51では外していた). 文字は全選択で残るので, 打てばその印のまま続き,
@@ -1808,9 +1805,9 @@ impl App {
                 }
                 true
             }
-            // 画像や2行以上の文を貼ったら書く窓にする
+            // 2行以上の文を貼ったら書く窓にする
             v if (ctrl && !shift && v == b'V' as u16) || (shift && !ctrl && v == VK_INSERT.0) => {
-                let handled = self.paste_search_compose(repeat);
+                let handled = self.paste_multiline();
                 if handled && ctrl {
                     EAT_EDIT_CHAR.set(Some(0x16));
                 }
@@ -1862,7 +1859,7 @@ impl App {
         c.set_text(&text);
         let (start, end) = self.editor.open(&text, caret);
         c.set_sel(start, end);
-        let ch = c.hwnd;
+        let (ch, n) = (c.hwnd, c.chars());
         self.browse.reset();
         self.menu = None;
         self.confirm = None;
@@ -1877,6 +1874,7 @@ impl App {
             let _ = ShowWindow(ch, SW_SHOW);
             let _ = SetFocus(Some(ch));
         }
+        storage::log(&format!("compose: shown ({n} chars)"));
         self.compose_sync();
     }
 
@@ -1891,11 +1889,11 @@ impl App {
     }
 
     fn open_draft(&mut self) {
-        let kept = self.drafts.has_draft(self.images.len());
+        let kept = self.drafts.has_draft();
         self.enter_compose(self.drafts.draft.clone(), None);
         if kept {
             if let Some(c) = &self.compose {
-                storage::log(&format!("compose: opened the draft ({} chars, {} images)", c.chars(), self.images.len()));
+                storage::log(&format!("compose: opened the draft ({} chars)", c.chars()));
             }
         }
     }
@@ -1933,47 +1931,19 @@ impl App {
         if self.drafts.archive_draft(current.as_deref()) {
             storage::save_drafts(&self.drafts);
         }
-        // 別の文を書き始めるとき, 前の書きかけに付けた画像を新しい文へ移さない
-        self.images.clear();
-    }
-
-    /// 検索の入力欄に画像や2行以上の文を貼ったら, 書く窓にする. 処理したらtrue
-    fn paste_search_compose(&mut self, repeat: bool) -> bool {
-        if self.compose.is_none() || self.capture {
-            return false;
-        }
-        let kind = clipboard::paste_kind(self.hwnd);
-        if cattach::suppress_search_paste_repeat(&kind, repeat) {
-            return true;
-        }
-        let text = self.edit_text();
-        let Some(body) = cattach::paste_to_compose(&kind, &text) else {
-            return self.paste_multiline(&text);
-        };
-        let (images, message) = match cattach::load_search_images(&kind, || self.read_clipboard_attachment(), Self::load_attachment_file) {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                self.attached(Some(e));
-                return true;
-            }
-        };
-        self.keep_old_draft();
-        self.images = images;
-        self.enter_compose(body, None);
-        storage::log("compose: image pasted in the search box");
-        if message.is_some() {
-            self.attached(message);
-        }
-        true
     }
 
     /// 検索の入力欄に2行以上の文を貼ったら, 書く窓にして続きを書けるようにする. 処理したらtrue
-    fn paste_multiline(&mut self, text: &str) -> bool {
+    fn paste_multiline(&mut self) -> bool {
+        if self.compose.is_none() || self.capture {
+            return false;
+        }
         let Some(t) = actions::clipboard_text(self.hwnd) else { return false };
         let body = t.trim_end_matches(['\r', '\n']);
         if !body.contains(['\r', '\n']) {
             return false;
         }
+        let text = self.edit_text();
         let (mut s, mut e) = (0u32, 0u32);
         unsafe {
             SendMessageW(self.edit, EM_GETSEL, Some(WPARAM(&mut s as *mut _ as usize)), Some(LPARAM(&mut e as *mut _ as isize)));
@@ -2100,12 +2070,12 @@ impl App {
         }
         let empty = self.compose.as_ref().is_some_and(|c| c.text().is_empty());
         match vk {
-            // Enterで送る, Shift+Enterで改行(Q2のB). Ctrl+Enterも送る
+            // EnterとCtrl+EnterはChatGPTを開く. Shift+Enterは改行(Q2のB)
             v if v == VK_RETURN.0 => {
                 if shift && !ctrl {
                     self.compose_newline();
                 } else if !shift {
-                    self.compose_send();
+                    self.compose_ask();
                 }
                 true
             }
@@ -2117,7 +2087,7 @@ impl App {
                 self.compose_history(v == VK_UP.0);
                 true
             }
-            // 空なら↑だけでも前に送った文を呼び出す. 呼び出した文のままなら, 続けて↑でさらに前, ↓で戻る(検索の入力欄のJ5と同じ)
+            // 空なら↑だけでも前の質問を呼び出す. 呼び出した文のままなら, 続けて↑でさらに前, ↓で戻る(検索の入力欄のJ5と同じ)
             v if (v == VK_UP.0 || v == VK_DOWN.0) && !shift
                 && ((v == VK_UP.0 && empty) || self.recalled_unchanged()) =>
             {
@@ -2125,13 +2095,6 @@ impl App {
                 true
             }
             v if v == VK_TAB.0 && !ctrl => self.compose_indent(shift),
-            // 最後に添付した画像を外す
-            v if v == VK_BACK.0 && ctrl && shift && !self.images.is_empty() => {
-                self.images.pop();
-                self.message = None;
-                self.layout();
-                true
-            }
             // 空でBackspaceなら検索に戻る
             v if v == VK_BACK.0 && !ctrl && empty => {
                 self.leave_compose();
@@ -2145,7 +2108,7 @@ impl App {
                 self.compose_wrap("*");
                 true
             }
-            // 押したままの繰り返しでは貼らない(確認17: Ctrl+Vの1回で同じ画像が4枚付いた. K73)
+            // 押したままの繰り返しでは貼らない
             v if (ctrl && !shift && v == b'V' as u16) || (shift && !ctrl && v == VK_INSERT.0) => {
                 if !repeat {
                     self.compose_paste();
@@ -2236,90 +2199,20 @@ impl App {
         self.compose_changed();
     }
 
-    /// 貼り付けは字だけにする(書式は入れない). 文字のない画像と, 画像のファイルは添付にする
+    /// 貼り付けは字だけにする(書式は入れない)
     fn compose_paste(&mut self) {
-        match clipboard::paste_kind(self.hwnd) {
-            Paste::Files(f) => return self.attach_files(&f),
-            Paste::Image => return self.attach_clipboard_image(),
-            Paste::Text => {}
-        }
         let Some(t) = actions::clipboard_text(self.hwnd) else { return };
         let Some(c) = &self.compose else { return };
         c.replace_sel(&t);
         self.compose_changed();
     }
 
-    /// 添付の結果を下の帯に出す
-    fn attached(&mut self, msg: Option<String>) {
-        self.message = msg.map(|m| (m, true));
-        self.layout();
-    }
-
-    /// クリップボードの画像を添付する
-    fn attach_clipboard_image(&mut self) {
-        if cattach::room(self.images.len()) == 0 {
-            return self.attached(Some(format!("Up to {} images", cattach::MAX_IMAGES)));
-        }
-        match self.read_clipboard_attachment() {
-            Ok(img) => {
-                self.images.push(img);
-                self.attached(None);
-            }
-            Err(e) => self.attached(Some(e)),
-        }
-    }
-
-    fn read_clipboard_attachment(&self) -> Result<Image, String> {
-        let img = clipboard::read_image(self.hwnd).ok_or_else(|| "Couldn't read the image on the clipboard".to_string())?;
-        storage::log(&format!("compose: attached an image from the clipboard ({}x{})", img.width, img.height));
-        Ok(img)
-    }
-
-    fn load_attachment_file(path: &str) -> Result<Image, String> {
-        let image = attach::load_file(path);
-        match &image {
-            Ok(img) => storage::log(&format!("compose: attached {path} ({}x{})", img.width, img.height)),
-            Err(e) => storage::log(&format!("compose: {e}")),
-        }
-        image
-    }
-
-    /// 画像のファイルを添付する(貼り付けと, 落としたファイル). 画像でないものは除く
-    fn attach_files(&mut self, paths: &[String]) {
-        let imgs: Vec<&String> = paths.iter().filter(|p| cattach::is_image_path(p)).collect();
-        if imgs.is_empty() {
-            return self.attached(Some("Only images (png, jpg, gif, webp) can be attached".into()));
-        }
-        let mut msg = None;
-        for p in imgs {
-            if cattach::room(self.images.len()) == 0 {
-                msg = Some(format!("Up to {} images", cattach::MAX_IMAGES));
-                break;
-            }
-            match Self::load_attachment_file(p) {
-                Ok(img) => self.images.push(img),
-                Err(e) => msg = Some(e),
-            }
-        }
-        self.attached(msg);
-    }
-
-    /// 窓に落としたファイル(書く窓のときだけ添付にする)
-    fn on_drop_files(&mut self, paths: Vec<String>) {
-        if !self.composing() || paths.is_empty() {
-            return;
-        }
-        self.attach_files(&paths);
-        // 落としたあとは続けて書けるよう, 書く窓を前に出す(K63)
-        self.focus_compose();
-    }
-
-    /// Ctrl+↑/Ctrl+↓: 送った文を呼び出す
     /// 呼び出した文のまま(手を加えていない)か
     fn recalled_unchanged(&self) -> bool {
         self.browse.is_browsing() && self.compose.as_ref().is_some_and(|c| c.text() == self.recalled)
     }
 
+    /// Ctrl+↑/Ctrl+↓: 前の質問を呼び出す
     fn compose_history(&mut self, older: bool) {
         let Some(c) = &mut self.compose else { return };
         let cur = c.text();
@@ -2333,24 +2226,16 @@ impl App {
         self.schedule_restyle(true);
     }
 
-    /// Enter: ChatGPTに送る. 長いのでURLではなく貼り付けで入れる(Q4のA)
-    fn compose_send(&mut self) {
+    /// Enter: 質問を入れたURL, または質問をコピーしてChatGPTを開く
+    fn compose_ask(&mut self) {
         let Some(c) = &self.compose else { return };
-        let text = c.text();
-        let q = text.trim();
-        if q.is_empty() && self.images.is_empty() {
+        let q = question_text(&c.text());
+        if q.is_empty() {
             return;
         }
-        let q = q.replace('\r', "\n");
-        let sent = if self.images.is_empty() {
-            actions::ask_chatgpt_long(self.hwnd, &q.replace('\n', "\r\n"), &self.config)
-        } else {
-            actions::ask_chatgpt_images(self.hwnd, &q.replace('\n', "\r\n"), &self.images, &self.config)
-        };
-        match sent {
+        match actions::ask_chatgpt(self.hwnd, &q, &self.config) {
             Ok(()) => {
                 self.drafts.push_sent(&q);
-                self.images.clear();
                 self.drafts.draft.clear();
                 storage::save_drafts(&self.drafts);
                 self.browse.reset();
@@ -2362,33 +2247,6 @@ impl App {
                 self.hide();
             }
             Err(e) => self.fail(e),
-        }
-    }
-
-    /// 画像つきの質問を送り終えた. 貼れなかったら知らせ(次に窓を出したときに見える), 貼れたらクリップボードを元に戻す
-    fn on_images_done(&mut self, d: actions::ImagesDone) {
-        if d.failed {
-            self.message = Some((cattach::NOT_ATTACHED.into(), true));
-            if self.visible() {
-                self.layout();
-            }
-            return;
-        }
-        if let Some(saved) = d.saved.filter(|s| !s.abort) {
-            // その間にほかの物をコピーしていたら戻さない
-            if d.ours != 0 && clipboard::sequence() == d.ours {
-                // 元に戻しただけなので, 履歴の先頭に出し直さない
-                self.clip_ignore = Some(clipboard::restore(self.hwnd, &saved));
-            }
-        }
-    }
-
-    /// 貼り付けに使ったあと, クリップボードを元に戻す(その間にほかの物をコピーしていなければ)
-    fn restore_clipboard(&mut self, r: actions::ClipRestore) {
-        if actions::clipboard_text(self.hwnd).as_deref() == Some(r.ours.as_str()) {
-            let _ = actions::copy_text(self.hwnd, &r.prev);
-            // 元に戻しただけなので, 履歴の先頭に出し直さない
-            self.clip_ignore = Some(clipboard::sequence());
         }
     }
 
@@ -2721,7 +2579,7 @@ impl App {
             }
         };
         match action {
-            // 改行して書く窓にする(K22). RichEditを作れなかったときは, 前の版と同じくすぐChatGPTに送る
+            // 改行して書く窓にする(K22). RichEditを作れなかったときは, すぐChatGPTを開く
             Some(KeyAction::Write) if self.compose.is_some() => {
                 if q.is_empty() {
                     self.open_draft();
@@ -3840,9 +3698,6 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             REQ_H.set(Some(rc.bottom - rc.top));
         }
     }
-    if msg == WM_DROPFILES {
-        return on_drop(wparam);
-    }
     let handled: Option<Option<LRESULT>> = with_app(|app| -> Option<LRESULT> {
         match msg {
             WM_PAINT => {
@@ -3941,20 +3796,6 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 app.icons.clear_favicons();
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                Some(LRESULT(0))
-            }
-            actions::WM_APP_IMAGES_DONE => {
-                if lparam.0 != 0 {
-                    let d = unsafe { Box::from_raw(lparam.0 as *mut actions::ImagesDone) };
-                    app.on_images_done(*d);
-                }
-                Some(LRESULT(0))
-            }
-            actions::WM_APP_CLIP_RESTORE => {
-                if lparam.0 != 0 {
-                    let r = unsafe { Box::from_raw(lparam.0 as *mut actions::ClipRestore) };
-                    app.restore_clipboard(*r);
                 }
                 Some(LRESULT(0))
             }
@@ -4272,7 +4113,7 @@ fn edit_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: us
             }
         }
         WM_PASTE => {
-            if let Some(true) = with_app(|app| app.paste_search_compose(false)) {
+            if let Some(true) = with_app(|app| app.paste_multiline()) {
                 return LRESULT(0);
             }
             // 標準の貼り付けは, クリップボードを開いたままEN_CHANGEを送る. その中で拡張に渡す文字を読むと
@@ -4371,24 +4212,12 @@ fn compose_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id:
             });
         }
         WM_PASTE => {
-            if with_app(|app| app.compose_paste()).is_some() {
-                return LRESULT(0);
-            }
+            with_app(|app| app.compose_paste());
+            return LRESULT(0);
         }
-        // 書く窓に落としたファイル(RichEditには渡さない)
-        WM_DROPFILES => return on_drop(wparam),
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-}
-
-/// 窓(書く窓の中を含む)にファイルを落とした. 書く窓なら画像を添付にする
-fn on_drop(wparam: WPARAM) -> LRESULT {
-    let hd = windows::Win32::UI::Shell::HDROP(wparam.0 as *mut _);
-    let paths = clipboard::drop_paths(hd);
-    unsafe { windows::Win32::UI::Shell::DragFinish(hd) };
-    with_app(|app| app.on_drop_files(paths));
-    LRESULT(0)
 }
 
 /// 窓の枠の色(Windows 11). ライトとダークで変える(K39)
@@ -4592,13 +4421,6 @@ pub fn run() {
     }
 
     set_border_color(hwnd);
-    // エクスプローラーから画像のファイルを落として添付する(書く窓のときだけ使う). RichEditはOLEの受け取りを外してあるので, WM_DROPFILESで受ける
-    unsafe {
-        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
-        if let Some(c) = &compose {
-            windows::Win32::UI::Shell::DragAcceptFiles(c.hwnd, true);
-        }
-    }
     let shared = Shared::new(config.clone());
     let dict: Arc<OnceLock<Dict>> = Arc::new(OnceLock::new());
     dict::start(hwnd, shared.clone(), dict.clone());
@@ -4700,7 +4522,6 @@ pub fn run() {
         browse: Browse::default(),
         recalled: String::new(),
         compose_h: 0,
-        images: Vec::new(),
         restyle_text: false,
         restyle_sel: false,
     };

@@ -1,5 +1,6 @@
 //! 長い質問を書く窓(K22)の書きかけと, 送った文の履歴. `%APPDATA%\Hikidashi\compose.json`に置く.
 
+use crate::{chatgpt::question_url, config::ChatGpt};
 use serde::{Deserialize, Serialize};
 
 /// 送った文を覚える数
@@ -28,8 +29,8 @@ impl Drafts {
         self.draft = if text.trim().is_empty() { String::new() } else { text.replace('\r', "\n") };
     }
 
-    pub fn has_draft(&self, image_count: usize) -> bool {
-        !self.draft.trim().is_empty() || image_count != 0
+    pub fn has_draft(&self) -> bool {
+        !self.draft.trim().is_empty()
     }
 
     /// 送った文を履歴の先頭に足す(同じ文は1つにする)
@@ -76,6 +77,24 @@ impl Editor {
 /// 改行を`\r`にそろえる(RichEditの段落の区切り)
 pub fn normalize(s: &str) -> String {
     s.replace("\r\n", "\r").replace('\n', "\r")
+}
+
+/// RichEditの文から, ChatGPTに渡す質問を作る
+pub fn question_text(text: &str) -> String {
+    text.trim().replace('\r', "\n")
+}
+
+/// 書く窓の下の帯に出す文字数と, URLに収まらないときの案内
+pub fn status_text(text: &str, chatgpt: &ChatGpt) -> String {
+    let n = text.chars().filter(|&c| c != '\r').count();
+    let mut status = format!("{n} chars");
+    if chatgpt.mode == "url" {
+        let q = question_text(text);
+        if !q.is_empty() && question_url(&chatgpt.url, &q).is_none() {
+            status.push_str(" · Too long for a link. Enter copies it and opens ChatGPT");
+        }
+    }
+    status
 }
 
 /// `Ctrl+↑`/`Ctrl+↓`で送った文を呼び出す. 呼び出す前の書きかけは覚えておき, 戻ったら出す
@@ -131,7 +150,7 @@ mod tests {
 
     #[test]
     fn returns_to_search_with_draft_kept() {
-        for (text, saved, images) in [("前の文\r続き", "前の文\n続き", 0), ("", "", 1), ("前の文", "前の文", 1)] {
+        for (text, saved) in [("前の文\r続き", "前の文\n続き"), ("前の文", "前の文")] {
             let mut editor = Editor::default();
             let mut drafts = Drafts::default();
             editor.open(text, None);
@@ -139,7 +158,7 @@ mod tests {
             editor.close();
 
             assert_eq!(editor, Editor::Search);
-            assert!(drafts.has_draft(images));
+            assert!(drafts.has_draft());
             assert_eq!(drafts.draft, saved);
             assert!(drafts.sent.is_empty());
         }
@@ -156,11 +175,27 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_without_images_is_not_a_draft() {
+    fn whitespace_is_not_a_draft() {
         let mut drafts = Drafts::default();
         drafts.keep(" \r");
-        assert!(!drafts.has_draft(0));
+        assert!(!drafts.has_draft());
         assert!(drafts.draft.is_empty());
+    }
+
+    #[test]
+    fn status_text_warns_only_when_the_question_url_is_too_long() {
+        let mut chatgpt = ChatGpt::default();
+        assert_eq!(status_text("猫\r犬", &chatgpt), "2 chars");
+
+        chatgpt.url = format!("https://chatgpt.com/{}?q={{q}}", "a".repeat(12_000 - "https://chatgpt.com/?q=".len() - 21));
+        assert_eq!(status_text("猫\r犬\r", &chatgpt), "2 chars");
+        assert_eq!(
+            status_text("猫\r犬a", &chatgpt),
+            "3 chars · Too long for a link. Enter copies it and opens ChatGPT"
+        );
+
+        chatgpt.mode = "clipboard".into();
+        assert_eq!(status_text("猫\r犬a", &chatgpt), "3 chars");
     }
 
     #[test]

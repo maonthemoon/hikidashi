@@ -102,10 +102,7 @@ const ID_BROWSER: i32 = 503;
 const ID_OPEN_IN: i32 = 504;
 const ID_EDGE_PROFILE: i32 = 505;
 const ID_GPT_MODE: i32 = 510;
-const ID_GPT_SEND: i32 = 513;
-const ID_GPT_DELAY: i32 = 514;
 const ID_GPT_HIDE: i32 = 515;
-const ID_GPT_IMAGE_WAIT: i32 = 516;
 const ID_ALIASES: i32 = 600;
 const ID_ALIAS_ADD: i32 = 601;
 const ID_ALIAS_EDIT: i32 = 602;
@@ -148,7 +145,7 @@ const MENU_KINDS: [&str; 3] = ["app", "file", "folder"];
 const KEY_LABELS: [&str; 5] = ["Ask ChatGPT", "Search Google", "Long question", "Run as admin", "Open in terminal"];
 const BROWSERS: [(&str, &str); 3] = [("default", "Windows default"), ("chrome", "Chrome"), ("edge", "Edge")];
 const OPEN_IN: [(&str, &str); 2] = [("window", "New window"), ("tab", "New tab")];
-const GPT_MODES: [(&str, &str); 2] = [("url", "Open with the question"), ("clipboard", "Copy, then open")];
+const GPT_MODES: [(&str, &str); 2] = [("url", "Open with question filled in"), ("clipboard", "Copy, then open")];
 /// 短い語で開くもの(エイリアス. K44)と, 「別のアプリで開く」の渡し方
 const ALIAS_KINDS: [&str; 5] = ["App", "Web page", "Command", "File", "Folder"];
 const PASS_KINDS: [&str; 3] = ["The selected item", "Its folder", "Custom"];
@@ -394,10 +391,6 @@ impl<'a> Page<'a> {
         let pad = if w < 100 { 6 } else { 10 };
         self.at(e, x + pad, y + (h - 22) / 2, w - 2 * pad, 22);
         e
-    }
-    fn number(&mut self, id: i32, label: &str, hint: &str, text: &str) {
-        let cy = self.named(label, hint, 80);
-        self.field(id, text, ES_NUMBER | ES_CENTER, self.right() - 80, cy - CTL_H / 2, 80, CTL_H);
     }
     /// ホットキー. 「なし」のボタンがないものも, 位置はそろえる
     fn hotkey(&mut self, id: i32, label: &str, hint: &str, value: &str, change: i32, clear: Option<i32>) {
@@ -1296,10 +1289,7 @@ fn build(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE, a: OpenArgs, 
         p.end_card();
         p.group("ChatGPT", "");
         p.card();
-        p.select(ID_GPT_MODE, "How to send a question", "If it fails, use \"Copy, then open\"", key_items(&GPT_MODES, &c.chatgpt.mode));
-        p.check(ID_GPT_SEND, "Press Enter automatically", "Only when ChatGPT is in front", c.chatgpt.send_enter);
-        p.number(ID_GPT_DELAY, "Wait before Enter", "Milliseconds, used when the Send button is not found", &c.chatgpt.send_delay_ms.to_string());
-        p.number(ID_GPT_IMAGE_WAIT, "Wait per image", "Milliseconds per image, used when the Send button is not found", &c.chatgpt.image_wait_ms.to_string());
+        p.select(ID_GPT_MODE, "How to open ChatGPT", "", key_items(&GPT_MODES, &c.chatgpt.mode));
         p.check(ID_GPT_HIDE, "Hide Markdown marks", "In long questions, except on the line you edit", c.chatgpt.hide_marks);
         p.end_card();
         sections.push(p.finish());
@@ -1561,27 +1551,15 @@ impl Settings {
         c.keys.admin = key(3);
         c.keys.terminal = key(4);
         c.tools.terminal = self.terminal_name();
-        c.chatgpt.send_enter = checked(item(h, ID_GPT_SEND));
         c.chatgpt.hide_marks = checked(item(h, ID_GPT_HIDE));
-        let mut err = None;
-        match t(ID_GPT_DELAY).parse() {
-            Ok(v) => c.chatgpt.send_delay_ms = v,
-            Err(_) => err = Some("Wait before Enter must be a number of ms.".to_string()),
-        }
-        match t(ID_GPT_IMAGE_WAIT).parse() {
-            Ok(v) => c.chatgpt.image_wait_ms = v,
-            Err(_) => {
-                err.get_or_insert("Wait per image must be a number of ms.".to_string());
-            }
-        }
         c.browser.browser = selected_key(item(h, ID_BROWSER), &BROWSERS);
         c.browser.open_in = selected_key(item(h, ID_OPEN_IN), &OPEN_IN);
         let dir = |list: &[(String, String)], id: i32| list.get(drop_sel(item(h, id))).map(|(d, _)| d.clone()).unwrap_or_else(|| "Default".into());
         c.browser.chrome_profile = dir(&self.profiles, ID_PROFILE);
         c.browser.edge_profile = dir(&self.edge_profiles, ID_EDGE_PROFILE);
         c.chatgpt.mode = selected_key(item(h, ID_GPT_MODE), &GPT_MODES);
-        if let Err(e) = c.validate() {
-            err.get_or_insert(e);
+        let err = c.validate().err();
+        if err.is_some() {
             c = self.without_mistakes(c);
         }
         (c, err)
@@ -1590,10 +1568,8 @@ impl Settings {
     /// 間違いのある欄だけを前の値に戻す(ほかの欄は反映できるように)
     fn without_mistakes(&self, c: Config) -> Config {
         let o = &self.orig;
-        let reverts: [&dyn Fn(&mut Config); 4] = [
+        let reverts: [&dyn Fn(&mut Config); 2] = [
             &|c| c.prefix = o.prefix.clone(),
-            &|c| c.chatgpt.send_delay_ms = o.chatgpt.send_delay_ms,
-            &|c| c.chatgpt.image_wait_ms = o.chatgpt.image_wait_ms,
             &|c| c.keys = o.keys.clone(),
         ];
         for f in reverts {

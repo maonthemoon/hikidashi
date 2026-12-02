@@ -606,33 +606,18 @@ fn paint_compose(hdc: HDC, app: &App, w: i32, h: i32) {
     draw_line(hdc, app, w, h);
     let top = h - s(STATUS_H, d);
     fill(hdc, &RECT { left: 0, top, right: w, bottom: h }, pal().bg_subtle);
-    let n = app.compose.as_ref().map(|c| c.chars()).unwrap_or(0);
-    let count = format!("{} chars", n);
+    let text = app.compose.as_ref().map(|c| c.text()).unwrap_or_default();
+    let count = hikidashi_core::compose::status_text(&text, &app.config.chatgpt);
     let cw = text_width(hdc, app.fonts.sub, &count);
-    let mut crc = RECT { left: w - s(PAD_X, d) - cw, top, right: w - s(PAD_X, d), bottom: h };
-    draw_text(hdc, app.fonts.sub, &count, pal().text_tertiary, &mut crc, DT_VCENTER | DT_RIGHT);
-    // 添付した画像(左に小さな箱). 知らせがなければ, 続けて外す方法を出す
-    let sizes: Vec<(u32, u32)> = app.images.iter().map(|i| (i.width, i.height)).collect();
-    let mut left = s(PAD_X, d);
-    if let Some(label) = hikidashi_core::attach::label(&sizes) {
-        let lw = text_width(hdc, app.fonts.sub, &label) + s(14, d);
-        let lh = s(20, d);
-        let lt = top + (h - top - lh) / 2;
-        let lrc = RECT { left, top: lt, right: (left + lw).min(crc.left - s(12, d)), bottom: lt + lh };
-        round_fill(hdc, &lrc, s(6, d), pal().bg_muted);
-        let mut trc = lrc;
-        draw_text(hdc, app.fonts.sub, &label, pal().text, &mut trc, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
-        left = lrc.right + s(10, d);
+    let pad = s(PAD_X, d);
+    let mut crc = RECT { left: (w - pad - cw).max(pad), top, right: w - pad, bottom: h };
+    draw_text(hdc, app.fonts.sub, &count, pal().text_tertiary, &mut crc, DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+    let (t, err) = app.status_message().unwrap_or_else(|| ("Ctrl+↑  Earlier questions".into(), false));
+    let mut src = RECT { left: pad, top, right: crc.left - s(12, d), bottom: h };
+    if src.left < src.right {
+        draw_text(hdc, app.fonts.sub, &t, if err { pal().danger } else { pal().text_tertiary }, &mut src, DT_VCENTER | DT_END_ELLIPSIS);
     }
-    let hint = if sizes.is_empty() {
-        "Ctrl+↑  Earlier questions"
-    } else {
-        hikidashi_core::attach::REMOVE_HINT
-    };
-    let (t, err) = app.status_message().unwrap_or_else(|| (hint.into(), false));
-    let mut src = RECT { left, top, right: crc.left - s(12, d), bottom: h };
-    draw_text(hdc, app.fonts.sub, &t, if err { pal().danger } else { pal().text_tertiary }, &mut src, DT_VCENTER | DT_END_ELLIPSIS);
-    // 上の帯(K24のQ2): ChatGPTに送る窓だと分かるよう, 左に印(接頭辞の印と同じ形), 右にキーの案内
+    // 上の帯(K24のQ2): 左にChatGPTの印(接頭辞の印と同じ形), 右にキーの案内
     let bh = s(COMPOSE_BAND, d);
     fill(hdc, &RECT { left: 0, top: 0, right: w, bottom: bh }, pal().bg_subtle);
     fill(hdc, &RECT { left: 0, top: bh - s(1, d).max(1), right: w, bottom: bh }, pal().border_faint);
@@ -644,7 +629,7 @@ fn paint_compose(hdc: HDC, app: &App, w: i32, h: i32) {
     round_fill(hdc, &crc, s(6, d), pal().bg_muted);
     let mut trc = crc;
     draw_text(hdc, app.fonts.tag, label, pal().text, &mut trc, DT_CENTER | DT_VCENTER);
-    let keys = "Enter  Send     Shift+Enter  New line     Esc  Close";
+    let keys = "Enter  Open ChatGPT     Shift+Enter  New line     Esc  Close";
     let mut krc = RECT { left: crc.right + s(12, d), top: 0, right: w - s(PAD_X, d), bottom: bh };
     draw_text(hdc, app.fonts.sub, keys, pal().text_tertiary, &mut krc, DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
 }

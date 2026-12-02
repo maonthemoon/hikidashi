@@ -1,6 +1,6 @@
 //! 設定ファイル(`%APPDATA%\Hikidashi\config.toml`. K4). 書いていない項目は初期値を使う.
 
-use serde::Deserialize;
+use serde::{de::IgnoredAny, Deserialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -424,16 +424,17 @@ pub struct Chrome {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChatGpt {
-    /// `url`: `?q=`で開いて自動送信. `clipboard`: 質問をコピーしてChatGPTを開く(F2)
+    /// `url`: 質問を`?q=`に入れて開く. `clipboard`: 質問をコピーして開く
     pub mode: String,
     pub url: String,
     pub home: String,
-    /// `?q=`で開いたあと, 前の窓のタイトルにChatGPTが入っていればEnterを送る(Q4)
-    pub send_enter: bool,
-    /// `?q=`の送信ボタンが見つからないとき, ChatGPTが前に出てからEnterまで待つ時間(ミリ秒). 前に出るまでの上限はこれに10秒を足す
-    pub send_delay_ms: u32,
-    /// 画像を貼ったあと, 送信ボタンが見つからないときの待ち(1枚あたりのミリ秒). ボタンの上限は枚数分に5秒を足す
-    pub image_wait_ms: u32,
+    // 前の版の設定を読めるように, 廃止した項目は値を捨てる(K105)
+    #[serde(rename = "send_enter")]
+    _send_enter: IgnoredAny,
+    #[serde(rename = "send_delay_ms")]
+    _send_delay_ms: IgnoredAny,
+    #[serde(rename = "image_wait_ms")]
+    _image_wait_ms: IgnoredAny,
     /// 長い質問を書く窓(K22)で, カーソルのない行のMarkdownの記号を隠す. falseなら薄く見せる
     pub hide_marks: bool,
 }
@@ -545,7 +546,7 @@ impl Default for Chrome {
 
 impl Default for ChatGpt {
     fn default() -> Self {
-        ChatGpt { mode: "url".into(), url: "https://chatgpt.com/?q={q}".into(), home: "https://chatgpt.com/".into(), send_enter: true, send_delay_ms: 5000, image_wait_ms: 3000, hide_marks: true }
+        ChatGpt { mode: "url".into(), url: "https://chatgpt.com/?q={q}".into(), home: "https://chatgpt.com/".into(), _send_enter: IgnoredAny, _send_delay_ms: IgnoredAny, _image_wait_ms: IgnoredAny, hide_marks: true }
     }
 }
 
@@ -775,19 +776,11 @@ pub fn to_toml(c: &Config) -> String {
     line(&format!("edge_exe = {}", q(&c.browser.edge_exe)));
     line("");
     line("[chatgpt]");
-    line("# \"url\" opens chatgpt.com/?q=... and sends the question.");
-    line("# \"clipboard\" copies the question and opens ChatGPT (use this if \"url\" stops working).");
+    line("# \"url\" opens chatgpt.com/?q=... with the question in the input box. You press Enter to send it.");
+    line("# \"clipboard\" copies the question and opens ChatGPT.");
     line(&format!("mode = {}", q(&c.chatgpt.mode)));
     line(&format!("url = {}", q(&c.chatgpt.url)));
     line(&format!("home = {}", q(&c.chatgpt.home)));
-    line("# With \"url\", press Enter in ChatGPT after it opens (only when the window in front is ChatGPT).");
-    line(&format!("send_enter = {}", c.chatgpt.send_enter));
-    line("# With ?q=, wait this many milliseconds after ChatGPT comes to the front if the send button cannot be found.");
-    line("# The limit for waiting for ChatGPT to come to the front is this value plus 10 seconds.");
-    line(&format!("send_delay_ms = {}", c.chatgpt.send_delay_ms));
-    line("# After pasting images, wait this many milliseconds per image if the send button cannot be found.");
-    line("# The limit for waiting for the send button to become enabled is the per-image wait times the image count plus 5 seconds.");
-    line(&format!("image_wait_ms = {}", c.chatgpt.image_wait_ms));
     line("# Long questions (Shift+Enter): hide Markdown marks such as ** and # except on the line you are editing. false shows them faintly.");
     line(&format!("hide_marks = {}", c.chatgpt.hide_marks));
     line("");
@@ -925,12 +918,6 @@ impl Config {
         if self.chatgpt.mode != "url" && self.chatgpt.mode != "clipboard" {
             return Err("ChatGPT mode must be url or clipboard.".into());
         }
-        if !(500..=30000).contains(&self.chatgpt.send_delay_ms) {
-            return Err("Wait before Enter must be between 500 and 30000 ms.".into());
-        }
-        if self.chatgpt.image_wait_ms > 60000 {
-            return Err("Wait per image must be between 0 and 60000 ms.".into());
-        }
         for (i, o) in self.open_with.iter().enumerate() {
             if o.name.trim().is_empty() {
                 return Err("Each \"Open with\" app needs a name.".into());
@@ -1025,19 +1012,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_chatgpt_options_are_read_and_omitted_on_save() {
+        let src = "[chatgpt]\nsend_enter = true\nsend_delay_ms = 5000\nimage_wait_ms = 3000\n";
+        let c = Config::parse(src).unwrap();
+        assert_eq!(c.chatgpt, ChatGpt::default());
+        let saved = to_toml(&c);
+        for key in ["send_enter", "send_delay_ms", "image_wait_ms"] {
+            assert!(!saved.contains(key));
+        }
+        assert!(Config::parse("[chatgpt]\nunknown_option = true\n").is_err());
+    }
+
+    #[test]
     fn open_with_round_trips() {
         let mut c = Config::default();
         c.open_with.push(OpenWith { name: "nvim".into(), exe: r"C:\WezTerm\wezterm-gui.exe".into(), args: "start -- nvim {path}".into() });
         c.tools.terminal = "Windows Terminal".into();
-        c.chatgpt.send_enter = false;
-        c.chatgpt.send_delay_ms = 5000;
-        c.chatgpt.image_wait_ms = 1500;
         c.chatgpt.hide_marks = false;
         assert_eq!(Config::parse(&to_toml(&c)).unwrap(), c);
-        assert_eq!(Config::parse("[chatgpt]\nsend_delay_ms = 4000\n").unwrap().chatgpt.image_wait_ms, 3000);
-        c.chatgpt.image_wait_ms = 60001;
-        assert!(c.validate().is_err());
-        c.chatgpt.image_wait_ms = 0;
         // 全部消したときは空のまま(初めの一覧に戻らない)
         c.open_with.clear();
         c.tools.terminal.clear();
