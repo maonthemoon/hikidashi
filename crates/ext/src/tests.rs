@@ -218,7 +218,10 @@ export function search(q,c){ if(q==="arr") return "str"; if(q==="ok") return [{t
     let r = run(&h, "bad", "arr", None);
     assert!(r[0].title.starts_with("Bad: "), "{}", r[0].title);
     let r = run(&h, "bad", "ok", None);
-    assert_eq!(r[0], ExtRow { title: "t".into(), subtitle: "".into(), copy: "t".into(), url: None, fill: None, complete: None, band: vec![], bad: false });
+    assert_eq!(r[0], ExtRow {
+        title: "t".into(), subtitle: "".into(), copy: "t".into(), url: None, fill: None,
+        complete: None, band: vec![], bad: false, copies: vec![], hint: None, guide: vec![],
+    });
     assert!(run(&h, "none", "x", None).is_empty());
 }
 
@@ -231,6 +234,42 @@ export function search(q){ return Array.from({length:80},(_, i)=>({title:"r"+i, 
     let r = run(&h, "m", "", None);
     assert_eq!(r.len(), 50);
     assert_eq!(r[1].url.as_deref(), Some("https://example.com/1"));
+}
+
+#[test]
+fn 行ごとのコピー項目とキーの説明と入力案内を読む() {
+    let d = tmpdir("row-guide");
+    fs::write(d.join("g.js"), r#"
+export const meta = { keyword: "g" };
+export function search() {
+  return [
+    {
+      title: "Frame", copy: "default", hint: "Copy frame",
+      copies: [
+        { label: "", copy: "invalid" }, { label: "Invalid", copy: "" },
+        ...Array.from({ length: 17 }, (_, i) => ({ label: `Copy ${i}`, copy: `${i}` })),
+      ],
+      guide: [
+        { text: "er", state: "" }, { text: "SA", state: "done" },
+        { text: "[BC]", state: "now" }, { text: "ADDR", state: "other" },
+        ...Array.from({ length: 13 }, (_, i) => ({ text: `DATA${i}` })),
+      ],
+    },
+    { title: "Empty hint", hint: "" },
+  ];
+}
+"#).unwrap();
+    let h = ExtHost::start(vec![d]);
+    let rows = run(&h, "g", "", None);
+    let r = &rows[0];
+    assert_eq!(r.copy, "default");
+    assert_eq!(r.copies, (0..16).map(|i| ExtCopy { label: format!("Copy {i}"), text: i.to_string() }).collect::<Vec<_>>());
+    assert_eq!(r.hint.as_deref(), Some("Copy frame"));
+    assert_eq!(r.guide.len(), 16);
+    assert_eq!(r.guide[..4], [("er", ""), ("SA", "done"), ("[BC]", "now"), ("ADDR", "")]
+        .map(|(text, state)| GuidePart { text: text.into(), state: state.into() }));
+    assert_eq!(r.guide[15], GuidePart { text: "DATA11".into(), state: "".into() });
+    assert_eq!(rows[1].hint, None);
 }
 
 #[test]

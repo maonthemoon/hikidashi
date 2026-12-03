@@ -3,8 +3,13 @@
 //! 拡張の形:
 //! ```js
 //! export const meta = { title: "MIPI RFFE", keyword: "mipi", clipboard: true };
-//! export function search(query, ctx) { return [{ title: "…", subtitle: "…", copy: "…", url: "…", fill: "…" }]; }
+//! export function search(query, ctx) {
+//!   return [{ title: "…", subtitle: "…", copy: "…", url: "…", fill: "…",
+//!     copies: [{ label: "Copy bits", copy: "1001…" }], hint: "Copy SSC + 23 bits",
+//!     guide: [{ text: "SA", state: "done" }, { text: "[BC]", state: "now" }] }];
+//! }
 //! ```
+//! `copies`(メニューのコピー項目), `hint`(Enterの説明), `guide`(題名の位置に描く案内)は省ける.
 //! `ctx`は`clipboard`(クリップボードの文字), `raw`(空白を落とす前の入力), `options`(設定ファイルの`[ext.<ファイル名>]`).
 //! `rquickjs`の`Runtime`はスレッドをまたげないので, 専用のスレッドを1本立ててその中で全部行う.
 //! 呼ぶ側は`ExtHost`にメッセージを送り, 結果を`Receiver`で受ける.
@@ -48,6 +53,12 @@ pub struct ExtRow {
     pub subtitle: String,
     /// Enterでコピーする文字(省くとtitle)
     pub copy: String,
+    /// →のメニューに出すコピー項目
+    pub copies: Vec<ExtCopy>,
+    /// 選んだときに下の帯に出すEnterの説明
+    pub hint: Option<String>,
+    /// 題名の位置に描く案内
+    pub guide: Vec<GuidePart>,
     /// あればEnterでURLを開く(Tabのメニューでコピー)
     pub url: Option<String>,
     /// あればEnterかTabで入力欄に入れる
@@ -71,10 +82,25 @@ pub struct Seg {
     pub bad: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtCopy {
+    pub label: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuidePart {
+    pub text: String,
+    pub state: String,
+}
+
 impl ExtRow {
     fn error(name: &str, msg: &str) -> ExtRow {
         let title = format!("{}: {}", name, msg);
-        ExtRow { copy: title.clone(), title, subtitle: String::new(), url: None, fill: None, complete: None, band: vec![], bad: true }
+        ExtRow {
+            copy: title.clone(), title, subtitle: String::new(), url: None, fill: None,
+            complete: None, band: vec![], bad: true, copies: vec![], hint: None, guide: vec![],
+        }
     }
 }
 
@@ -438,6 +464,7 @@ fn run_search(guard: &Guard, exts: &HashMap<String, Loaded>, keyword: &str, quer
 
 fn rows_from_json(v: &serde_json::Value) -> Vec<ExtRow> {
     let s = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+    let nonempty = |o: &serde_json::Value, k: &str| s(o, k).filter(|x| !x.is_empty());
     v.as_array()
         .map(|a| {
             a.iter()
@@ -450,7 +477,26 @@ fn rows_from_json(v: &serde_json::Value) -> Vec<ExtRow> {
                         .and_then(|b| b.as_array())
                         .map(|b| b.iter().take(64).map(|g| Seg { label: s(g, "label").unwrap_or_default(), bits: s(g, "bits").unwrap_or_default(), kind: s(g, "kind").unwrap_or_default(), gap: flag(g, "gap"), bad: flag(g, "bad") }).collect())
                         .unwrap_or_default();
-                    Some(ExtRow { complete: s(o, "complete").filter(|u| !u.is_empty()), band, bad: flag(o, "bad"), subtitle: s(o, "subtitle").unwrap_or_default(), url: s(o, "url").filter(|u| !u.is_empty()), fill: s(o, "fill").filter(|u| !u.is_empty()), title, copy })
+                    let copies = o.get("copies").and_then(|a| a.as_array()).into_iter().flatten()
+                        .filter_map(|item| Some(ExtCopy { label: nonempty(item, "label")?, text: nonempty(item, "copy")? }))
+                        .take(16)
+                        .collect();
+                    let guide = o.get("guide").and_then(|a| a.as_array()).into_iter().flatten()
+                        .filter_map(|part| {
+                            let text = s(part, "text")?;
+                            let state = match part.get("state").and_then(|v| v.as_str()) {
+                                Some(state @ ("now" | "done")) => state,
+                                _ => "",
+                            };
+                            Some(GuidePart { text, state: state.into() })
+                        })
+                        .take(16)
+                        .collect();
+                    Some(ExtRow {
+                        title, copy, copies, hint: nonempty(o, "hint"), guide, band,
+                        complete: nonempty(o, "complete"), bad: flag(o, "bad"),
+                        subtitle: s(o, "subtitle").unwrap_or_default(), url: nonempty(o, "url"), fill: nonempty(o, "fill"),
+                    })
                 })
                 .take(MAX_ROWS)
                 .collect()

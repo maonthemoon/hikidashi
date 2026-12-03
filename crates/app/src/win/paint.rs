@@ -10,6 +10,7 @@ use hikidashi_core::catalog::Kind;
 use hikidashi_core::help;
 use hikidashi_core::kill;
 use hikidashi_core::router::{split_display_name, Action, Icon, Mode, Row, Source, Sym};
+use hikidashi_ext::GuidePart;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{RECT, SIZE};
@@ -513,8 +514,8 @@ pub fn paint(app: &mut App) {
                 }
                 let isz = s(ICON, d);
                 draw_glyph(mem, app, it.glyph, pad + s(12, d), y + (s(ROW_H, d) - isz) / 2, isz, pal().text_secondary, true);
-                let fh = text_height(mem, app.fonts.name);
-                draw_name(mem, app, &it.label, &[], pad + s(12 + ICON + 12, d), y + (s(ROW_H, d) - fh) / 2, w - s(120, d), pal().text, false, false);
+                let mut label = RECT { left: row_text_left(pad, d), right: rr.right - s(12, d), ..rr };
+                draw_text(mem, app.fonts.name, &it.label, pal().text, &mut label, DT_VCENTER | DT_END_ELLIPSIS);
                 y += s(ROW_H, d);
             }
             y += pad;
@@ -650,13 +651,16 @@ fn draw_band(hdc: HDC, app: &App, band: &[hikidashi_ext::Seg], pad: i32, y: i32,
             break;
         }
         let rc = RECT { left: x, top, right: x + bw, bottom };
-        let edge = g.kind == "b";
+        let edge = matches!(g.kind.as_str(), "ssc" | "b");
         let c = match g.kind.as_str() {
             "sa" => mix(p.bg, p.accent, 0.30),
-            "addr" => mix(p.bg, p.accent, 0.16),
+            "cmd" => mix(p.bg, p.blue, 0.22),
+            "bc" => mix(p.bg, p.teal, 0.25),
+            "addr" => mix(p.bg, p.gold, 0.32),
             "data" => p.ok_bg,
-            "mask" => mix(p.bg, p.text, 0.22),
-            "b" => p.border,
+            "mask" => mix(p.bg, p.purple, 0.24),
+            "p" => mix(p.bg, p.text, 0.32),
+            "ssc" | "b" => p.border,
             _ => mix(p.bg, p.text, 0.10),
         };
         round_fill(hdc, &rc, s(6, d), if g.bad { p.danger } else { c });
@@ -680,6 +684,33 @@ fn draw_selected_row(hdc: HDC, r: &RECT, dpi: u32) {
     super::parts::selection_mark(hdc, r, dpi);
 }
 
+fn draw_guide(hdc: HDC, app: &App, guide: &[GuidePart], mut rc: RECT) {
+    let p = pal();
+    let d = app.dpi;
+    let space = text_width(hdc, app.fonts.name, " ");
+    for part in guide {
+        let now = part.state == "now";
+        let font = if now && !app.fonts.name_bold.is_invalid() { app.fonts.name_bold } else { app.fonts.name };
+        let pad = if now { s(5, d) } else { 0 };
+        if rc.left + 2 * pad >= rc.right {
+            break;
+        }
+        let right = (rc.left + text_width(hdc, font, &part.text) + 2 * pad).min(rc.right);
+        let color = match part.state.as_str() {
+            "now" => p.accent_text,
+            "done" => p.text_tertiary,
+            _ => p.text_secondary,
+        };
+        if now {
+            // RoundRectには半径の2倍を渡す.
+            round_fill(hdc, &RECT { right, ..rc }, s(8, d), mix(p.bg, p.accent, 0.22));
+        }
+        let mut text = RECT { left: rc.left + pad, right: right - pad, ..rc };
+        draw_text(hdc, font, &part.text, color, &mut text, DT_VCENTER | DT_END_ELLIPSIS);
+        rc.left = right + space;
+    }
+}
+
 fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pad: i32, y: i32, w: i32) {
     let d = app.dpi;
     let rh = s(ROW_H, d);
@@ -687,7 +718,8 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
     if selected {
         draw_selected_row(hdc, &rr, d);
     }
-    if app.ext.view {
+    let guide = app.ext.guides.get(index).filter(|g| app.ext.view && !g.is_empty());
+    if app.ext.view && guide.is_none() {
         if let Some(b) = app.ext.bands.get(index).filter(|b| !b.is_empty()) {
             draw_band(hdc, app, b, pad, y, w);
             return;
@@ -742,11 +774,18 @@ fn draw_row(hdc: HDC, app: &mut App, row: &Row, index: usize, selected: bool, pa
     };
     let positions = if confirm { &[][..] } else { &row.positions };
     let accent_match = is_dark() && !confirm && !ended;
-    if sub.is_empty() {
-        draw_name(hdc, app, name, positions, nx, y + (rh - name_h) / 2, max_w, color, confirm, accent_match);
+    let (top, sub_rect) = if sub.is_empty() {
+        (y + (rh - name_h) / 2, None)
     } else {
-        let (top, mut src) = row_text_rect(hdc, app, y, nx, nx + max_w, name_h);
+        let (top, rect) = row_text_rect(hdc, app, y, nx, nx + max_w, name_h);
+        (top, Some(rect))
+    };
+    if let Some(guide) = guide {
+        draw_guide(hdc, app, guide, RECT { left: nx, top, right: nx + max_w, bottom: top + name_h });
+    } else {
         draw_name(hdc, app, name, positions, nx, top, max_w, color, confirm, accent_match);
+    }
+    if let Some(mut src) = sub_rect {
         let sub_color = if ended {
             mix(p.text_tertiary, if selected { p.bg_muted } else { p.bg }, 0.5)
         } else {

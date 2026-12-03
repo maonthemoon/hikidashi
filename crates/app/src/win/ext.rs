@@ -5,7 +5,7 @@ use super::{clipboard, storage};
 use hikidashi_core::help;
 use hikidashi_core::router::{Action, Icon, Row};
 use hikidashi_core::scripts as cscripts;
-use hikidashi_ext::{ExtHost, ExtMeta, ExtRow, Options, Seg};
+use hikidashi_ext::{ExtCopy, ExtHost, ExtMeta, ExtRow, GuidePart, Options, Seg};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -56,7 +56,11 @@ pub struct Ext {
     pub view: bool,
     prev_view: bool,
     /// 行ごとのEnterでコピーする文字(`view`のとき)
-    pub copies: Vec<String>,
+    pub enter_copies: Vec<String>,
+    /// 行ごとのメニューのコピー項目, Enterの説明, 題名の位置に描く案内
+    pub copies: Vec<Vec<ExtCopy>>,
+    pub hints: Vec<Option<String>>,
+    pub guides: Vec<Vec<GuidePart>>,
     /// 行ごとの帯, 誤りか, Tabで入れる文字(`view`のとき)
     pub bands: Vec<Vec<Seg>>,
     pub bads: Vec<bool>,
@@ -100,7 +104,10 @@ impl Ext {
             active: None,
             view: false,
             prev_view: false,
+            enter_copies: vec![],
             copies: vec![],
+            hints: vec![],
+            guides: vec![],
             bands: vec![],
             bads: vec![],
             completes: vec![],
@@ -154,7 +161,10 @@ impl Ext {
     }
 
     fn clear_rows(&mut self) {
+        self.enter_copies.clear();
         self.copies.clear();
+        self.hints.clear();
+        self.guides.clear();
         self.bands.clear();
         self.bads.clear();
         self.completes.clear();
@@ -260,13 +270,18 @@ impl Ext {
         drop(g);
         self.pending = None;
         self.clear_rows();
-        for r in &rows {
-            self.copies.push(r.copy.clone());
-            self.bands.push(r.band.clone());
+        let mut result = Vec::with_capacity(rows.len());
+        for r in rows {
+            result.push(make_row(&r));
+            self.enter_copies.push(r.copy);
+            self.copies.push(r.copies);
+            self.hints.push(r.hint);
+            self.guides.push(r.guide);
+            self.bands.push(r.band);
             self.bads.push(r.bad);
-            self.completes.push(r.complete.clone());
+            self.completes.push(r.complete);
         }
-        Some(rows.iter().map(make_row).collect())
+        Some(result)
     }
 
     /// 結果を待っている世代. なければNone
