@@ -432,10 +432,11 @@ pub struct Chrome {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChatGpt {
-    /// `url`: 質問を`?q=`に入れて開く. `clipboard`: 質問をコピーして開く
+    /// `url`: 先読みして貼るか, 質問を`?q=`に入れて開く. `clipboard`: 質問をコピーして開く
     pub mode: String,
     pub url: String,
     pub home: String,
+    pub auto_send: bool,
     // 前の版の設定を読めるように, 廃止した項目は値を捨てる(K105)
     #[serde(rename = "send_enter")]
     _send_enter: IgnoredAny,
@@ -554,7 +555,7 @@ impl Default for Chrome {
 
 impl Default for ChatGpt {
     fn default() -> Self {
-        ChatGpt { mode: "url".into(), url: "https://chatgpt.com/?q={q}".into(), home: "https://chatgpt.com/".into(), _send_enter: IgnoredAny, _send_delay_ms: IgnoredAny, _image_wait_ms: IgnoredAny, hide_marks: true }
+        ChatGpt { mode: "url".into(), url: "https://chatgpt.com/?q={q}".into(), home: "https://chatgpt.com/".into(), auto_send: true, _send_enter: IgnoredAny, _send_delay_ms: IgnoredAny, _image_wait_ms: IgnoredAny, hide_marks: true }
     }
 }
 
@@ -784,11 +785,13 @@ pub fn to_toml(c: &Config) -> String {
     line(&format!("edge_exe = {}", q(&c.browser.edge_exe)));
     line("");
     line("[chatgpt]");
-    line("# \"url\" opens chatgpt.com/?q=... with the question in the input box. You press Enter to send it.");
+    line("# \"url\" opens ChatGPT and pastes the question with Chrome or Edge. Otherwise it uses the question URL.");
     line("# \"clipboard\" copies the question and opens ChatGPT.");
     line(&format!("mode = {}", q(&c.chatgpt.mode)));
     line(&format!("url = {}", q(&c.chatgpt.url)));
     line(&format!("home = {}", q(&c.chatgpt.home)));
+    line("# auto_send: after pasting the question into ChatGPT and checking it is there, press Enter to send it.");
+    line(&format!("auto_send = {}", c.chatgpt.auto_send));
     line("# Long questions (Shift+Enter): hide Markdown marks such as ** and # except on the line you are editing. false shows them faintly.");
     line(&format!("hide_marks = {}", c.chatgpt.hide_marks));
     line("");
@@ -1010,6 +1013,7 @@ mod tests {
         c.files.box_db = r"%LOCALAPPDATA%\Box\Box\data\sync.db".into();
         c.prefix.wsl = String::new();
         c.chatgpt.mode = "clipboard".into();
+        c.chatgpt.auto_send = false;
         c.browser.browser = "edge".into();
         c.browser.open_in = "tab".into();
         c.browser.edge_profile = "Profile 1".into();
@@ -1029,6 +1033,13 @@ mod tests {
             assert!(!saved.contains(key));
         }
         assert!(Config::parse("[chatgpt]\nunknown_option = true\n").is_err());
+    }
+
+    #[test]
+    fn old_chatgpt_config_defaults_to_auto_send() {
+        let c = Config::parse("[chatgpt]\nmode = 'url'\nhide_marks = false\n").unwrap();
+        assert!(c.chatgpt.auto_send);
+        assert!(!c.chatgpt.hide_marks);
     }
 
     #[test]

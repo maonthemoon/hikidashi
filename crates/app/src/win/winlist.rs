@@ -104,7 +104,7 @@ pub fn window_items(wins: &[Win]) -> Vec<Item> {
         .collect()
 }
 
-fn window_title(hwnd: HWND) -> Option<String> {
+pub fn window_title(hwnd: HWND) -> Option<String> {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
         if len == 0 {

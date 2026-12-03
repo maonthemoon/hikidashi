@@ -103,6 +103,8 @@ const ID_OPEN_IN: i32 = 504;
 const ID_EDGE_PROFILE: i32 = 505;
 const ID_GPT_MODE: i32 = 510;
 const ID_GPT_HIDE: i32 = 515;
+const ID_GPT_AUTO_SEND: i32 = 516;
+const ID_GPT_RESET: i32 = 517;
 const ID_ALIASES: i32 = 600;
 const ID_ALIAS_ADD: i32 = 601;
 const ID_ALIAS_EDIT: i32 = 602;
@@ -145,7 +147,7 @@ const MENU_KINDS: [&str; 3] = ["app", "file", "folder"];
 const KEY_LABELS: [&str; 5] = ["Ask ChatGPT", "Search Google", "Long question", "Run as admin", "Open in terminal"];
 const BROWSERS: [(&str, &str); 3] = [("default", "Windows default"), ("chrome", "Chrome"), ("edge", "Edge")];
 const OPEN_IN: [(&str, &str); 2] = [("window", "New window"), ("tab", "New tab")];
-const GPT_MODES: [(&str, &str); 2] = [("url", "Open with question filled in"), ("clipboard", "Copy, then open")];
+const GPT_MODES: [(&str, &str); 2] = [("url", "Open ChatGPT and paste the question"), ("clipboard", "Copy, then open")];
 /// 短い語で開くもの(エイリアス. K44)と, 「別のアプリで開く」の渡し方
 const ALIAS_KINDS: [&str; 5] = ["App", "Web page", "Command", "File", "Folder"];
 const PASS_KINDS: [&str; 3] = ["The selected item", "Its folder", "Custom"];
@@ -379,10 +381,13 @@ impl<'a> Page<'a> {
         self.at(c, self.x + 4, y + 3, self.w - 8, h - 6);
     }
     fn select(&mut self, id: i32, label: &str, hint: &str, items: (Vec<String>, usize)) {
-        let cy = self.named(label, hint, CTL_W);
+        self.select_with_width(id, label, hint, items, CTL_W);
+    }
+    fn select_with_width(&mut self, id: i32, label: &str, hint: &str, items: (Vec<String>, usize), width: i32) {
+        let cy = self.named(label, hint, width);
         let d = self.m.drop(id, items.0, items.1);
         surface(d, |p| p.card);
-        self.at(d, self.right() - CTL_W, cy - CTL_H / 2, CTL_W, CTL_H);
+        self.at(d, self.right() - width, cy - CTL_H / 2, width, CTL_H);
     }
     /// 枠付きの入力欄
     fn field(&mut self, id: i32, text: &str, style: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
@@ -1289,8 +1294,15 @@ fn build(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE, a: OpenArgs, 
         p.end_card();
         p.group("ChatGPT", "");
         p.card();
-        p.select(ID_GPT_MODE, "How to open ChatGPT", "", key_items(&GPT_MODES, &c.chatgpt.mode));
+        p.select_with_width(ID_GPT_MODE, "How to open ChatGPT", "", key_items(&GPT_MODES, &c.chatgpt.mode), 320);
+        p.check(ID_GPT_AUTO_SEND, "Send automatically", "Only after checking the question is in the input box", c.chatgpt.auto_send);
         p.check(ID_GPT_HIDE, "Hide Markdown marks", "In long questions, except on the line you edit", c.chatgpt.hide_marks);
+        let label = "Restore defaults";
+        let width = button_w(label, 64);
+        let cy = p.row(50) + 25;
+        let reset = p.m.button(ID_GPT_RESET, label);
+        surface(reset, |p| p.card);
+        p.at(reset, p.right() - width, cy - CTL_H / 2, width, CTL_H);
         p.end_card();
         sections.push(p.finish());
     }
@@ -1552,6 +1564,7 @@ impl Settings {
         c.keys.terminal = key(4);
         c.tools.terminal = self.terminal_name();
         c.chatgpt.hide_marks = checked(item(h, ID_GPT_HIDE));
+        c.chatgpt.auto_send = checked(item(h, ID_GPT_AUTO_SEND));
         c.browser.browser = selected_key(item(h, ID_BROWSER), &BROWSERS);
         c.browser.open_in = selected_key(item(h, ID_OPEN_IN), &OPEN_IN);
         let dir = |list: &[(String, String)], id: i32| list.get(drop_sel(item(h, id))).map(|(d, _)| d.clone()).unwrap_or_else(|| "Default".into());
@@ -1934,6 +1947,14 @@ impl Settings {
             ID_NAME_RESET => {
                 self.work.files.exclude = Files::default().exclude;
                 fill_list(item(self.hwnd, ID_NAMES), &self.work.files.exclude);
+                vec![]
+            }
+            ID_GPT_RESET => {
+                let d = config::ChatGpt::default();
+                let (items, sel) = key_items(&GPT_MODES, &d.mode);
+                set_drop(item(self.hwnd, ID_GPT_MODE), items, sel);
+                set_check(item(self.hwnd, ID_GPT_AUTO_SEND), d.auto_send);
+                set_check(item(self.hwnd, ID_GPT_HIDE), d.hide_marks);
                 vec![]
             }
             ID_ALIAS_ADD => vec![Task::Editor(EditKind::Alias { orig: None, short: Short::default() })],

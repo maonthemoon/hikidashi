@@ -87,7 +87,7 @@ fn excluded_open() -> bool {
 }
 
 /// 開いている間に呼ぶ. 文字(CF_UNICODETEXT). 大きすぎれば`Err(())`
-fn text_open() -> Option<Result<String, ()>> {
+fn text_open(max_bytes: usize) -> Option<Result<String, ()>> {
     unsafe {
         if !available(CF_TEXT_ID) {
             return None;
@@ -95,14 +95,15 @@ fn text_open() -> Option<Result<String, ()>> {
         let h = GetClipboardData(CF_TEXT_ID).ok()?;
         let hg = HGLOBAL(h.0);
         // UTF-16なので, バイト数の半分が文字数. 大きすぎるものは読まない
-        if GlobalSize(hg) > MAX_TEXT_BYTES * 2 + 2 {
+        let size = GlobalSize(hg);
+        if size > max_bytes {
             return Some(Err(()));
         }
         let p = GlobalLock(hg) as *const u16;
         if p.is_null() {
             return None;
         }
-        let max = GlobalSize(hg) / 2;
+        let max = size / 2;
         let mut n = 0usize;
         while n < max && *p.add(n) != 0 {
             n += 1;
@@ -152,7 +153,7 @@ pub fn read_for_history(hwnd: HWND) -> Option<ClipKind> {
         if let Some(f) = files_open() {
             return (!f.is_empty()).then_some(ClipKind::Files(f));
         }
-        match text_open()? {
+        match text_open(MAX_TEXT_BYTES * 2 + 2)? {
             Ok(t) if t.len() <= MAX_TEXT_BYTES => Some(ClipKind::Text(t)),
             _ => None,
         }
@@ -168,7 +169,7 @@ pub fn read_text(hwnd: HWND) -> Option<String> {
     if !open(hwnd) {
         return None;
     }
-    let r = text_open().and_then(|r| r.ok());
+    let r = text_open(MAX_TEXT_BYTES * 2 + 2).and_then(|r| r.ok());
     unsafe {
         let _ = CloseClipboard();
     }
@@ -307,15 +308,50 @@ pub fn set_text(hwnd: HWND, text: &str) -> Result<(), String> {
     if !open(hwnd) {
         return Err("The clipboard is in use by another app".into());
     }
-    let w = wide(text);
-    let bytes: Vec<u8> = w.iter().flat_map(|c| c.to_le_bytes()).collect();
     let ok = unsafe {
-        let _ = EmptyClipboard();
-        let ok = set_open(CF_TEXT_ID, &bytes);
+        let ok = replace_text_open(Some(text));
         let _ = CloseClipboard();
         ok
     };
     if ok { Ok(()) } else { Err("Could not copy to the clipboard".into()) }
+}
+
+unsafe fn replace_text_open(text: Option<&str>) -> bool {
+    if EmptyClipboard().is_err() {
+        return false;
+    }
+    text.is_none_or(|text| {
+        let bytes: Vec<u8> = wide(text).iter().flat_map(|c| c.to_le_bytes()).collect();
+        set_open(CF_TEXT_ID, &bytes)
+    })
+}
+
+/// クリップボードを開いたまま, 今の文字を控えて貼り付ける質問に替える
+pub fn set_text_for_paste(hwnd: HWND, text: &str) -> Result<(Option<String>, u32), String> {
+    if !open(hwnd) {
+        return Err("clipboard in use".into());
+    }
+    unsafe {
+        let previous = text_open(usize::MAX).and_then(Result::ok);
+        let ok = replace_text_open(Some(text));
+        let _ = CloseClipboard();
+        ok.then(|| (previous, sequence())).ok_or_else(|| "could not write to the clipboard".into())
+    }
+}
+
+/// 貼り付けの間に他のアプリが書き換えていなければ, 控えた文字か空の状態に戻す
+pub fn restore_text_after_paste(hwnd: HWND, previous: Option<&str>, text: &str, written: u32) {
+    if open(hwnd) {
+        unsafe {
+            let ours = sequence() == written && text_open(usize::MAX).and_then(Result::ok).as_deref() == Some(text);
+            if ours && !replace_text_open(previous) {
+                super::storage::log("chatgpt: could not restore the clipboard");
+            }
+            let _ = CloseClipboard();
+        }
+    } else {
+        super::storage::log("chatgpt: could not restore the clipboard");
+    }
 }
 
 /// `DROPFILES`(20バイト)と, 0で区切って2つの0で終わるUTF-16のパスの並び

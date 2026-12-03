@@ -234,6 +234,7 @@ pub struct App {
     exe_path: String,
     /// 長い質問を書く窓(K22). RichEditを作れなければNone(Shift+Enterは前の版と同じくすぐ送る)
     pub compose: Option<compose::Compose>,
+    chatgpt_preload: actions::ChatGptPreload,
     /// 書きかけと送った文
     drafts: Drafts,
     editor: Editor,
@@ -290,6 +291,8 @@ thread_local! {
     static REQ_H: Cell<Option<i32>> = const { Cell::new(None) };
     /// 書く窓で処理したキーの文字(WM_CHAR)を捨てる
     static EAT_CHAR: Cell<bool> = const { Cell::new(false) };
+    /// ブラウザーを隠した知らせ. メニューを開いてAppを借りている間にも届く
+    static CHATGPT_PRELOAD_RESULT: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 
 /// 窓のプロシージャなどから`App`を使う. すでに使用中(呼び出しの途中で同じ窓にメッセージが来た)ならNone
@@ -1175,6 +1178,7 @@ impl App {
         }
         if self.visible() {
             if self.composing() {
+                self.chatgpt_preload.start(self.hwnd, &self.config);
                 self.compose_sync();
             } else if !self.script_view {
                 self.refresh();
@@ -1876,6 +1880,9 @@ impl App {
             let _ = SetFocus(Some(ch));
         }
         storage::log(&format!("compose: shown ({n} chars)"));
+        if self.visible() {
+            self.chatgpt_preload.start(self.hwnd, &self.config);
+        }
         self.compose_sync();
     }
 
@@ -2227,14 +2234,14 @@ impl App {
         self.schedule_restyle(true);
     }
 
-    /// Enter: 質問を入れたURL, または質問をコピーしてChatGPTを開く
+    /// Enter: ChatGPTを開いて質問を渡す
     fn compose_ask(&mut self) {
         let Some(c) = &self.compose else { return };
         let q = question_text(&c.text());
         if q.is_empty() {
             return;
         }
-        match actions::ask_chatgpt(self.hwnd, &q, &self.config) {
+        match self.chatgpt_preload.ask_chatgpt(self.hwnd, &q, &self.config) {
             Ok(()) => {
                 self.drafts.push_sent(&q);
                 self.drafts.draft.clear();
@@ -2244,7 +2251,6 @@ impl App {
                     c.set_text("");
                 }
                 self.close_compose();
-                self.focus_input();
                 self.hide();
             }
             Err(e) => self.fail(e),
@@ -2595,7 +2601,7 @@ impl App {
                     return;
                 }
                 let hwnd = self.hwnd;
-                match actions::ask_chatgpt(hwnd, &q, &self.config) {
+                match self.chatgpt_preload.ask_chatgpt(hwnd, &q, &self.config) {
                     Ok(()) => self.finish(None),
                     Err(e) => self.fail(e),
                 }
@@ -2808,7 +2814,7 @@ impl App {
                 outlook::open(entry_id);
                 Ok(())
             }
-            Action::ChatGpt(q) => actions::ask_chatgpt(hwnd, q, &cfg),
+            Action::ChatGpt(q) => self.chatgpt_preload.ask_chatgpt(hwnd, q, &cfg),
             Action::Google(q) => actions::google(q, &cfg),
             Action::OpenUrl(u) => actions::open_url(u, &cfg),
             Action::Run(c) => actions::run_command(c),
@@ -3118,7 +3124,10 @@ impl App {
                 Some(it) => self.kill_processes(it),
                 None => Ok(()),
             },
-            MenuAct::ChatGpt => actions::ask_chatgpt(hwnd, self.edit_text().trim(), &cfg),
+            MenuAct::ChatGpt => {
+                let q = self.edit_text();
+                self.chatgpt_preload.ask_chatgpt(hwnd, q.trim(), &cfg)
+            }
             MenuAct::Google => actions::google(self.edit_text().trim(), &cfg),
         };
         match r {
@@ -3241,6 +3250,7 @@ impl App {
                 5 => self.open_settings(),
                 7 => self.open_manual(None),
                 6 => {
+                    self.chatgpt_preload.close(self.hwnd, CHATGPT_PRELOAD_RESULT.take());
                     self.shared.quit.store(true, std::sync::atomic::Ordering::Relaxed);
                     system::tray_remove(self.hwnd);
                     PostQuitMessage(0);
@@ -3403,8 +3413,12 @@ impl App {
         match picked {
             Picked::Multi(t) if self.compose.is_some() => {
                 self.keep_old_draft();
+                let was_visible = self.visible();
                 self.enter_compose(t, None);
                 self.show_inner(false);
+                if !was_visible {
+                    self.chatgpt_preload.start(self.hwnd, &self.config);
+                }
             }
             // 書く窓を作れなかったときは, 1行にして入力欄に入れる
             Picked::Multi(t) => {
@@ -3688,6 +3702,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 }
 
 fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == actions::WM_APP_CHATGPT_PRELOAD {
+        CHATGPT_PRELOAD_RESULT.set(Some(HWND(wparam.0 as *mut _)));
+        return LRESULT(0);
+    }
     // 止まっていないかの合図(K29). Appを借りていても返事する
     if msg == diag::WM_APP_PING {
         diag::pong(wparam.0 as u64);
@@ -3951,6 +3969,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_APP_QUIT => {
+                app.chatgpt_preload.close(hwnd, CHATGPT_PRELOAD_RESULT.take());
                 app.shared.quit.store(true, std::sync::atomic::Ordering::Relaxed);
                 system::tray_remove(hwnd);
                 unsafe { PostQuitMessage(0) };
@@ -3994,6 +4013,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                app.chatgpt_preload.close(hwnd, CHATGPT_PRELOAD_RESULT.take());
                 app.hide_path_tip();
                 app.remove_mode_ring();
                 unsafe { PostQuitMessage(0) };
@@ -4527,6 +4547,7 @@ pub fn run() {
         taskbar_msg,
         exe_path,
         compose,
+        chatgpt_preload: actions::ChatGptPreload::default(),
         drafts: storage::load_drafts(),
         editor: Editor::default(),
         browse: Browse::default(),
@@ -4578,9 +4599,13 @@ pub fn run() {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if let Some(window) = CHATGPT_PRELOAD_RESULT.take() {
+                with_app(|app| app.chatgpt_preload.on_window(hwnd, window));
+            }
         }
     }
     with_app(|app| {
+        app.chatgpt_preload.close(hwnd, CHATGPT_PRELOAD_RESULT.take());
         app.save_draft();
         storage::save_learn(&app.learn);
         storage::save_history(&app.history);
