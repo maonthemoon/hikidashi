@@ -21,7 +21,7 @@ pub fn config_prompt(toml: &str, ja: bool) -> String {
 - Windowsのパスは '...' で囲む(例: 'D:\\tools'). \\ を重ねない. パスは C:\\Users\\… のように実際のパスで書く(%USERPROFILE% も読める).
 - [prefix]: キーワード. 空白を入れない. 同じものを2つに使わない. 空にするとその種類を使わない.
 - [alias]: 語 = \"アプリの名前\". 語に空白を入れない. 例: ppt = \"PowerPoint\"
-- [[command]]: 語でWebページ, コマンド, ファイル, フォルダーを開く. name(空白なし. 重ならない), title(なくてもよい), url, run, file, folder のどれか1つ. {{q}} は語の後に打った文字(url と run だけ).
+- [[command]]: 語でWebページ, コマンド, ファイル, フォルダーを開く. name(空白なし. 重ならない), url, run, file, folder のどれか1つ. {{q}} は語の後に打った文字(url と run だけ).
 - [files], [apps]: 一覧は ['...', '...'] の形. exclude の * は何文字にでも合う.
 - [keys]: {keys} のどれか, または空. 同じものを2つに使わない.
 - [menu]: {menu} から選ぶ.
@@ -50,7 +50,7 @@ pub fn config_prompt(toml: &str, ja: bool) -> String {
 - Put Windows paths in '...' (for example 'D:\\tools') and do not double the \\. Write real paths such as C:\\Users\\… (%USERPROFILE% is also read).
 - [prefix]: keywords. No spaces, no duplicates. Empty turns that kind off.
 - [alias]: word = \"app name\". No spaces in the word. Example: ppt = \"PowerPoint\"
-- [[command]]: a word that opens a web page, a command, a file or a folder. name (no spaces, no duplicates), title (optional), and one of url, run, file or folder. {{q}} is what is typed after the word (url and run only).
+- [[command]]: a word that opens a web page, a command, a file or a folder. name (no spaces, no duplicates), and one of url, run, file or folder. {{q}} is what is typed after the word (url and run only).
 - [files], [apps]: lists look like ['...', '...']. In exclude, * matches anything.
 - [keys]: one of {keys}, or empty. No duplicates.
 - [menu]: choose from {menu}.

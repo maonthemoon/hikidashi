@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// 残す件数の上限(古いものから消す)
 pub const MAX_SNAPSHOTS: usize = 100;
-/// 1行目の文字数の上限(越えたら`…`)
+/// 一覧の入力と結果それぞれの文字数の上限(越えたら`…`)
 const NAME_CHARS: usize = 100;
 
 /// 保存した1行
@@ -84,14 +84,16 @@ impl Snapshots {
         self.items.retain(|s| s.input != input);
     }
 
-    /// 打った語(空白区切り)を全部含むもの(大文字小文字は区別しない). 入力の文字で絞る. 新しい順
+    /// 入力と最初の結果を, 打った語(空白区切り)で絞る. 大文字小文字は区別せず, 新しい順
     pub fn filter(&self, query: &str) -> Vec<&Snapshot> {
         let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
         self.items
             .iter()
             .filter(|s| {
-                let hay = s.input.to_lowercase();
-                words.iter().all(|w| hay.contains(w.as_str()))
+                let input = s.input.to_lowercase();
+                let first = s.rows.first().map(|r| r.name.to_lowercase());
+                words.iter().all(|w| input.contains(w.as_str())
+                    || first.as_ref().is_some_and(|name| name.contains(w.as_str())))
             })
             .collect()
     }
@@ -102,10 +104,21 @@ impl Snapshots {
     }
 }
 
-/// 保存した最初の結果と, 残りの行数を下の帯に出す. `prefix`は入力の先頭に付けたモードの印.
-pub fn saved_message(input: &str, prefix: Option<&str>, rows: &[SnapRow]) -> Option<String> {
+/// 入力から計算の印(`=`または設定のキーワード)を除く.
+fn calculation_input<'a>(input: &'a str, calc_prefix: &str) -> &'a str {
+    [calc_prefix, "="].into_iter()
+        .filter(|prefix| !prefix.is_empty())
+        .find_map(|prefix| {
+            input.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(prefix))?;
+            input[prefix.len()..].strip_prefix(' ')
+        })
+        .unwrap_or(input)
+}
+
+/// 保存した最初の結果と, 残りの行数を下の帯に出す.
+pub fn saved_message(input: &str, calc_prefix: &str, rows: &[SnapRow]) -> Option<String> {
     let (first, rest) = rows.split_first()?;
-    let text = prefix.and_then(|p| input.strip_prefix(p)?.strip_prefix(' ')).unwrap_or(input);
+    let text = calculation_input(input, calc_prefix);
     let mut message = format!("Saved: {text} → {}", first.name);
     match rest.len() {
         0 => (),
@@ -127,7 +140,7 @@ fn clip_name(s: &str) -> String {
 }
 
 /// `snap `のあとの語で絞った一覧の行. 保存がなければ案内の1行. 新しい順
-pub fn rows(s: &Snapshots, query: &str, now: u64, tz: i64) -> Vec<Row> {
+pub fn rows(s: &Snapshots, query: &str, calc_prefix: &str, now: u64, tz: i64) -> Vec<Row> {
     if s.is_empty() {
         return vec![Row {
             name: "No saved results".into(),
@@ -150,8 +163,15 @@ pub fn rows(s: &Snapshots, query: &str, now: u64, tz: i64) -> Vec<Row> {
         .map(|e| {
             let n = e.rows.len();
             let unit = if n == 1 { "row" } else { "rows" };
+            let name = match e.rows.first() {
+                Some(first) => {
+                    let input = calculation_input(&e.input, calc_prefix);
+                    format!("{} → {}", clip_name(input), clip_name(&first.name))
+                }
+                None => clip_name(&e.input),
+            };
             Row {
-                name: clip_name(&e.input),
+                name,
                 sub: format!("{} · {} · {n} {unit}", e.kind, when(now, e.at, tz)),
                 sub_bold: vec![],
                 sub_full_path: None,
@@ -217,11 +237,11 @@ mod tests {
     #[test]
     fn saved_message_uses_the_first_row_and_counts_the_rest() {
         let rows: Vec<_> = ["13.98 dB", "second", "third", "fourth"].into_iter().flat_map(r).collect();
-        assert_eq!(saved_message("= vswr 1.5", Some("="), &rows).as_deref(), Some("Saved: vswr 1.5 → 13.98 dB (+3 rows)"));
-        assert_eq!(saved_message("= 1+2", Some("="), &r("3")).as_deref(), Some("Saved: 1+2 → 3"));
-        assert_eq!(saved_message("math vswr 1.5", Some("math"), &rows[..2]).as_deref(), Some("Saved: vswr 1.5 → 13.98 dB (+1 row)"));
-        assert_eq!(saved_message("script arg", None, &r("output")).as_deref(), Some("Saved: script arg → output"));
-        assert_eq!(saved_message("= 1+2", Some("="), &[]), None);
+        assert_eq!(saved_message("= vswr 1.5", "=", &rows).as_deref(), Some("Saved: vswr 1.5 → 13.98 dB (+3 rows)"));
+        assert_eq!(saved_message("= 1+2", "=", &r("3")).as_deref(), Some("Saved: 1+2 → 3"));
+        assert_eq!(saved_message("math vswr 1.5", "math", &rows[..2]).as_deref(), Some("Saved: vswr 1.5 → 13.98 dB (+1 row)"));
+        assert_eq!(saved_message("script arg", "=", &r("output")).as_deref(), Some("Saved: script arg → output"));
+        assert_eq!(saved_message("= 1+2", "=", &[]), None);
     }
 
     #[test]
@@ -281,24 +301,50 @@ mod tests {
     fn list_rows_text() {
         let day = 86_400u64;
         let now = 20_781 * day + 14 * 3600 + 5 * 60;
+        let cfg = crate::config::Config::parse("[prefix]\ncalc = 'math'").unwrap();
+        let calc_prefix = &cfg.prefix.calc;
         let mut s = Snapshots::default();
-        let three = (0..3).map(|i| SnapRow { name: format!("n{i}"), sub: String::new(), copy: String::new() }).collect();
-        s.add("= vswr 1.5", "calc", three, now - 3 * 60);
-        s.add("mipi x", "ext", r("1"), now - day);
-        s.add("run y", "script", r("1"), now - 3 * day);
-        let list = rows(&s, "", now, 0);
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[2].name, "= vswr 1.5");
-        assert_eq!(list[2].sub, "calc · Today 14:02 · 3 rows");
+        let calc_rows = |input| crate::calc::evaluate(input).unwrap().rows.into_iter()
+            .map(|r| SnapRow { name: r.value, sub: r.note, copy: r.copy }).collect();
+        assert!(s.add("= vswr 1.5", "calc", calc_rows("vswr 1.5"), now - 3 * 60));
+        assert!(s.add("= 1+2", "calc", calc_rows("1+2"), now));
+        assert!(s.add("math 2+3", "calc", calc_rows("2+3"), now));
+        assert!(s.add("mipi x", "ext", r("output"), now - day));
+        assert!(s.add("run y", "script", r("1"), now - 3 * day));
+        let (s, err) = Snapshots::from_json(&s.to_json());
+        assert!(err.is_none());
+        let list = rows(&s, "", calc_prefix, now, 0);
+        let names: Vec<_> = list.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["run y → 1", "mipi x → output", "2+3 → 5", "1+2 → 3", "vswr 1.5 → 13.98 dB"]);
+        assert_eq!(list[4].sub, "calc · Today 14:02 · 4 rows");
         assert_eq!(list[1].sub, "ext · Yesterday 14:05 · 1 row");
         assert_eq!(list[0].sub, "script · Nov 21 14:05 · 1 row");
-        assert!(matches!(&list[2].action, Action::SnapOpen(i) if i == "= vswr 1.5"));
-        assert_eq!(rows(&s, "mipi", now, 0).len(), 1);
+        assert!(matches!(&list[4].action, Action::SnapOpen(i) if i == "= vswr 1.5"));
+        for query in ["13.98", "VSWR 13.98 DB"] {
+            assert_eq!(rows(&s, query, calc_prefix, now, 0), list[4..]);
+        }
+    }
+
+    #[test]
+    fn list_legacy_snapshot_without_rows_shows_only_input() {
+        let (s, err) = Snapshots::from_json(r#"{"items":[{"input":"= 1+2","kind":"calc","at":0,"rows":[]}]}"#);
+        assert!(err.is_none());
+        let list = rows(&s, "", "=", 0, 0);
+        assert_eq!(list[0].name, "= 1+2");
+        assert_eq!(list[0].sub, "calc · Today 00:00 · 0 rows");
+    }
+
+    #[test]
+    fn list_keeps_result_visible_after_clipping_long_input() {
+        let input = "x".repeat(NAME_CHARS + 1);
+        let mut s = Snapshots::default();
+        assert!(s.add(&format!("mipi {input}"), "ext", r("output"), 0));
+        assert!(rows(&s, "", "=", 0, 0)[0].name.ends_with("… → output"));
     }
 
     #[test]
     fn empty_list_guide() {
-        let r = rows(&Snapshots::default(), "", 0, 0);
+        let r = rows(&Snapshots::default(), "", "=", 0, 0);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].name, "No saved results");
         assert_eq!(r[0].sub, "Press Ctrl+S on a result to save it");

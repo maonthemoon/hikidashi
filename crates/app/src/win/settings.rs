@@ -111,7 +111,7 @@ const ID_ALIAS_EDIT: i32 = 602;
 const ID_ALIAS_DEL: i32 = 603;
 // 項目を直す小さな窓
 const E_NAME: i32 = 10;
-const E_TITLE: i32 = 11;
+const E_ARGS: i32 = 11;
 const E_KIND: i32 = 12;
 const E_VALUE: i32 = 13;
 const E_ERROR: i32 = 14;
@@ -121,7 +121,7 @@ const E_APPS: i32 = 17;
 const E_BROWSE: i32 = 18;
 
 const SECTIONS: [&str; 8] = ["General", "Hotkeys", "Keywords", "Search", "Apps", "Actions", "Web", "Aliases"];
-const PREFIX_LABELS: [&str; 12] = ["Apps", "Files", "Bookmarks", "End a process", "WSL", "Box", "Google", "ChatGPT", "Clipboard history", "Calculator", "Saved results", "Calendar"];
+const PREFIX_LABELS: [&str; 12] = ["Apps", "Files", "Bookmarks", "End a process", "WSL", "Box", "Google", "ChatGPT", "Clipboard history", "Calculator", "Saved calculations", "Calendar"];
 /// キーワードで探すものの説明(K52)
 const PREFIX_NOTES: [&str; 12] = [
     "Apps in the Start menu",
@@ -134,7 +134,7 @@ const PREFIX_NOTES: [&str; 12] = [
     "A long question to ChatGPT",
     "Text and files you copied",
     "Numbers, formulas, RF, MIPI",
-    "Results saved with Ctrl+S",
+    "Calculation results saved with Ctrl+S",
     "Outlook appointments",
 ];
 const LANGS: [(&str, &str); 3] = [("auto", "Same as Windows"), ("ja", "日本語"), ("en", "English")];
@@ -812,7 +812,7 @@ fn open_at(a: OpenArgs, section: usize, at: Option<POINT>, activate: bool) {
     if let Some(h) = settings_hwnd() {
         unsafe {
             let _ = ShowWindow(h, SW_RESTORE);
-            let _ = SetForegroundWindow(editor_hwnd().unwrap_or(h));
+            actions::set_foreground(editor_hwnd().unwrap_or(h));
         }
         return;
     }
@@ -840,7 +840,7 @@ fn open_at(a: OpenArgs, section: usize, at: Option<POINT>, activate: bool) {
     unsafe {
         if activate {
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            actions::set_foreground(hwnd);
             let _ = SetFocus(Some(side));
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1082,8 +1082,7 @@ fn alias_rows(c: &Config) -> Vec<String> {
     let apps = c.alias.iter().map(|(k, v)| format!("{k}\t{}\t{v}", tr(ALIAS_KINDS[0])));
     let cmds = c.command.iter().map(|m| {
         let (kind, target) = m.target().map_or((1, ""), |(k, v)| (k as usize, v));
-        let shown = m.title.as_deref().filter(|t| !t.is_empty()).map_or_else(|| target.to_string(), |t| format!("{t} · {target}"));
-        format!("{}\t{}\t{shown}", m.name, tr(ALIAS_KINDS[kind]))
+        format!("{}\t{}\t{target}", m.name, tr(ALIAS_KINDS[kind]))
     });
     apps.chain(cmds).collect()
 }
@@ -1738,7 +1737,6 @@ impl Settings {
                         let (k, v) = c.target().unwrap_or((CommandKind::Url, ""));
                         sh.kind = k as usize;
                         sh.value = v.to_string();
-                        sh.title = c.title.clone().unwrap_or_default();
                     }
                 }
                 Some(Task::Editor(EditKind::Alias { orig: Some(orig), short: sh }))
@@ -1784,7 +1782,8 @@ impl Settings {
                     self.alias_keys().iter().position(|k| k == word).unwrap_or(0)
                 } else {
                     let v = Some(short.value.clone());
-                    let mut cmd = Command { name: word.clone(), title: (!short.title.is_empty()).then(|| short.title.clone()), ..Default::default() };
+                    let mut cmd = Command::default();
+                    cmd.name.clone_from(word);
                     match short.kind {
                         1 => cmd.url = v,
                         3 => cmd.file = v,
@@ -2152,7 +2151,6 @@ struct Short {
     word: String,
     kind: usize,
     value: String,
-    title: String,
 }
 
 #[derive(Clone)]
@@ -2275,20 +2273,15 @@ fn open_editor(owner: HWND, kind: EditKind) {
             let mut p = Page::new(&mut m, X, y2, FW);
             p.form_hint("{q} is replaced with what you type after the word.");
             p.form_hint("Use {q?} if it can be left empty.");
-            let mut y3 = p.y;
+            bottom = bottom.max(p.y);
             groups.push(Group { modes: &[1, 2], section: p.finish() });
             let mut p = Page::new(&mut m, X, y2, FW);
             let bw = button_w("Browse…", 72);
             let b = p.m.button(E_BROWSE, "Browse…");
             p.at(b, X + FORM_L, p.y, bw, CTL_H);
             p.y += CTL_H + 8;
-            y3 = y3.max(p.y);
-            groups.push(Group { modes: &[3, 4], section: p.finish() });
-            let mut p = Page::new(&mut m, X, y3, FW);
-            p.form_edit("Shown as", E_TITLE, &short.title, full);
-            p.form_hint("Optional, for example Open Jira issue");
             bottom = bottom.max(p.y);
-            groups.push(Group { modes: &[1, 2, 3, 4], section: p.finish() });
+            groups.push(Group { modes: &[3, 4], section: p.finish() });
         }
         EditKind::OpenWith { ow, .. } => {
             p.form_edit("Name", E_NAME, &ow.name, full);
@@ -2304,7 +2297,7 @@ fn open_editor(owner: HWND, kind: EditKind) {
             let y = p.y;
             base = p.finish();
             let mut p = Page::new(&mut m, X, y, FW);
-            p.form_edit("Arguments", E_TITLE, if pass == 2 { args } else { "" }, full);
+            p.form_edit("Arguments", E_ARGS, if pass == 2 { args } else { "" }, full);
             p.form_hint("{path}: the selected item, {dir}: its folder");
             bottom = p.y;
             groups.push(Group { modes: &[2], section: p.finish() });
@@ -2348,7 +2341,7 @@ fn open_editor(owner: HWND, kind: EditKind) {
     unsafe {
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        actions::set_foreground(hwnd);
         let _ = SetFocus(Some(item(hwnd, E_NAME)));
     }
 }
@@ -2359,7 +2352,7 @@ fn close_editor() {
         unsafe {
             // 先に持ち主を戻してから閉じる(ほかのアプリが前に出ないように)
             let _ = EnableWindow(e.owner, true);
-            let _ = SetForegroundWindow(e.owner);
+            actions::set_foreground(e.owner);
             let _ = DestroyWindow(e.hwnd);
         }
         delete_fonts(&e.fonts);
@@ -2380,10 +2373,10 @@ fn editor_values(hwnd: HWND, kind: &EditKind) -> EditKind {
     match kind {
         EditKind::Alias { orig, .. } => EditKind::Alias {
             orig: orig.clone(),
-            short: Short { word: t(E_NAME), kind: k, value: if k == 0 { t(E_APP) } else { t(E_VALUE) }, title: t(E_TITLE) },
+            short: Short { word: t(E_NAME), kind: k, value: if k == 0 { t(E_APP) } else { t(E_VALUE) } },
         },
         EditKind::OpenWith { index, .. } => {
-            let args = [String::new(), PASS_FOLDER.to_string(), t(E_TITLE)][k.min(2)].clone();
+            let args = [String::new(), PASS_FOLDER.to_string(), t(E_ARGS)][k.min(2)].clone();
             EditKind::OpenWith { index: *index, ow: OpenWith { name: t(E_NAME), exe: t(E_VALUE), args } }
         }
     }

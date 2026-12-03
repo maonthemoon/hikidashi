@@ -1,8 +1,13 @@
 //! ChatGPTを開くURLと, 先読み・貼り付けの判定.
 
-use crate::router::url_encode;
+use crate::router::{url_encode, Action};
 
 const URL_Q_MAX: usize = 12_000;
+
+/// 検索の入力が2文字以上で, ChatGPTの行が先頭なら先読みする.
+pub fn preload_for_search(input: &str, first: Option<&Action>) -> bool {
+    matches!(first, Some(Action::ChatGpt(_))) && input.chars().nth(1).is_some()
+}
 
 pub fn can_preload(mode: &str, browser: Option<&str>, exe_found: bool) -> bool {
     mode == "url" && matches!(browser, Some("chrome" | "edge")) && exe_found
@@ -39,6 +44,17 @@ pub fn question_url(template: &str, text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_preload_requires_two_characters_and_chatgpt_first() {
+        let chat = Action::ChatGpt("猫犬".into());
+        let file = Action::Path("notes.txt".into());
+        assert!(preload_for_search("猫犬", Some(&chat)));
+        assert!(!preload_for_search("猫", Some(&chat)));
+        assert!(!preload_for_search("", Some(&chat)));
+        assert!(!preload_for_search("猫犬", Some(&file)));
+        assert!(!preload_for_search("猫犬", None));
+    }
 
     #[test]
     fn pasted_question_comparison_ignores_line_endings_and_invisible_padding() {

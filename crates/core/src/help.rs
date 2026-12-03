@@ -145,7 +145,7 @@ pub(crate) static KEYWORDS: [Keyword; 12] = [
     Keyword::new("chatgpt", Mode::ChatGpt, |p| &p.chatgpt, "ChatGPT", "Write a long question to ChatGPT", "質問 chatgpt", Icon::Symbol(Sym::Chat)),
     Keyword::new("clipboard", Mode::Clipboard, |p| &p.clipboard, "Clipboard history", "Text and files you copied", "クリップボード 履歴", Icon::Symbol(Sym::Clipboard)),
     Keyword::new("calc", Mode::Calc, |p| &p.calc, "Calculator", "Numbers, formulas, RF", "計算 電卓 rf", Icon::Calc),
-    Keyword::new("snapshot", Mode::Snapshot, |p| &p.snapshot, "Saved results", "Results saved with Ctrl+S", "保存", Icon::Symbol(Sym::Save)),
+    Keyword::new("snapshot", Mode::Snapshot, |p| &p.snapshot, "Saved calculations", "Calculation results saved with Ctrl+S", "保存", Icon::Symbol(Sym::Save)),
     Keyword::new("calendar", Mode::Calendar, |p| &p.calendar, "Calendar", "Outlook appointments", "予定 カレンダー outlook", Icon::Calendar),
 ];
 
@@ -231,7 +231,7 @@ fn key_entries(cfg: &Config) -> impl Iterator<Item = Entry> + '_ {
         (&cfg.keys.terminal, "Open the folder in a terminal", "keys", "ターミナル"),
         ("Tab", "Complete the selected row", "keys", "補完"),
         ("→", "Actions for the selected row", "tab", "メニュー 操作 右"),
-        ("Ctrl+S", "Save the result (see snap)", "snap", "保存"),
+        ("Ctrl+S", "Save the calculation result (see snap)", "snap", "保存"),
         ("↑", "With an empty box, bring back what you typed", "keys", "履歴 前 上"),
         ("Backspace", "After \\ in a path, go up to the parent folder", "paste", "親 フォルダー 戻る"),
     ];
@@ -301,7 +301,7 @@ fn alias_entries(cfg: &Config, src: &HelpSources) -> Vec<Entry> {
             }
             None => (Action::Fill(format!("{} ", c.name)), None),
         };
-        let mut e = Entry::new(&c.name, &c.display_target(what), "alias", command_icon(c), Action::Alias { keyword: c.name.clone(), query, space: c.takes_query(), then: Box::new(then) }, &c.name);
+        let mut e = Entry::new(&c.name, what, "alias", command_icon(c), Action::Alias { keyword: c.name.clone(), query, space: c.takes_query(), then: Box::new(then) }, &c.name);
         e.row.learn_key = learn;
         out.push(e);
     }
@@ -326,8 +326,8 @@ pub fn rows(cfg: &Config, src: &HelpSources, plugins: Vec<Entry>, words: &str) -
     let mut entries = keyword_entries(cfg);
     entries.extend(key_entries(cfg));
     for c in &cfg.command {
-        let (_, what) = c.target().unwrap_or((crate::config::CommandKind::Run, ""));
-        let mut entry = help_row(&c.name, &c.name, &c.display_target(what), "command");
+        let what = c.target().map_or("", |(_, target)| target);
+        let mut entry = help_row(&c.name, &c.name, what, "command");
         if !c.takes_query() {
             // `{q}`がなければ名前だけで使うので, 空白を足さずに入れる(K85)
             entry.row.action = Action::Fill(c.name.clone());
@@ -460,11 +460,11 @@ mod tests {
         let all = rows(&cfg, &src, vec![], "alias");
         assert_eq!(names(&all), ["ppt → PowerPoint", "xx → Missing", "tracker", "mitsumori"]);
         assert_eq!(all[0].sub, "App alias");
-        assert_eq!(all[2].sub, "Open an issue · https://tracker.example.com/{q}");
+        assert_eq!(all[2].sub, "https://tracker.example.com/{q}");
         assert_eq!(all[3].sub, r"C:\m.xlsx");
         assert!(all.iter().all(|r| r.tag == "alias"));
-        assert_eq!(rows(&cfg, &src, vec![], "alias open an issue"), all[2..3]);
-        let help = rows(&cfg, &src, vec![], "open an issue");
+        assert_eq!(rows(&cfg, &src, vec![], "alias tracker.example.com"), all[2..3]);
+        let help = rows(&cfg, &src, vec![], "tracker.example.com");
         assert_eq!(names(&help), ["tracker"]);
         assert_eq!(help[0].sub, all[2].sub);
         assert_eq!(help[0].tag, "command");

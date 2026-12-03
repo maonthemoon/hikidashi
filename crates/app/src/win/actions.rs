@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::{ffi::OsStringExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND, LPARAM, RECT, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM, S_FALSE, S_OK};
@@ -38,6 +38,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static CHATGPT_FOREGROUND_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Hikidashiの窓を前に出す. ChatGPTの起動窓を探している間だけ前景ロックを一時解除する.
+pub fn set_foreground(hwnd: HWND) {
+    let locked = CHATGPT_FOREGROUND_LOCKED.load(Ordering::SeqCst);
+    unsafe {
+        if locked { let _ = LockSetForegroundWindow(LSFW_UNLOCK); }
+        let _ = SetForegroundWindow(hwnd);
+        if locked { let _ = LockSetForegroundWindow(LSFW_LOCK); }
+    }
+}
 
 /// ShellExecuteで開く. 失敗したら文を返す.
 pub fn shell(verb: &str, file: &str, params: &str, dir: &str, show_hidden: bool) -> Result<(), String> {
@@ -347,6 +358,7 @@ impl ChatGptTarget {
         }
         unsafe {
             EnumWindows(Some(remember), LPARAM(&mut previous as *mut _ as isize)).ok()?;
+            CHATGPT_FOREGROUND_LOCKED.store(true, Ordering::SeqCst);
             let _ = LockSetForegroundWindow(LSFW_LOCK);
         }
         let mut cmd = std::process::Command::new(&self.exe);
@@ -486,6 +498,7 @@ fn chatgpt_without_preload(owner: HWND, q: &str, cfg: &Config) -> Result<(), Str
 }
 
 fn unlock_chatgpt_foreground() {
+    CHATGPT_FOREGROUND_LOCKED.store(false, Ordering::SeqCst);
     let _ = unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
 }
 
@@ -594,7 +607,7 @@ fn show_chatgpt(owner: HWND, hwnd: HWND, text: String, auto_send: bool) {
     let shown = Instant::now();
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        set_foreground(hwnd);
     }
     log(&format!("chatgpt: showing the preloaded window ({state})"));
     let (owner, hwnd) = (owner.0 as isize, hwnd.0 as isize);
@@ -858,7 +871,7 @@ pub fn switch_to(hwnd: isize) {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(h);
+        set_foreground(h);
     }
 }
 

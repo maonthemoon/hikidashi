@@ -391,7 +391,7 @@ fn item_row(src: Source, it: &Item, hit: &Hit, learn: i32, query: &str) -> Row {
                 row.sub_bold.extend(bold);
             }
         }
-    } else if let Some(v) = hit.via.as_ref().filter(|v| !v.eq_ignore_ascii_case(&it.name)) {
+    } else if let Some(v) = hit.via.as_ref().filter(|v| it.args != ALIAS_ARG && !v.eq_ignore_ascii_case(&it.name)) {
         // 別名で一致したときは2行目にその語を出す(なぜ出たかがわかるように)
         row.sub = if it.sub.is_empty() { v.clone() } else { format!("{} · {}", v, it.sub) };
     }
@@ -501,30 +501,29 @@ fn path_like_row(full: String, kind: PathKind) -> Row {
     }
 }
 
-/// 自作コマンドの検索用の一覧(H2). 登録した語に加え, `title`やファイル名でも探せるようにする.
+/// 自作コマンドの検索用の一覧(H2). ファイルとフォルダーは対象の名前でも探せる.
 pub fn command_items(cfg: &Config) -> Vec<Item> {
     cfg.command
         .iter()
         .map(|c| {
             let (kind, target) = c.target().unwrap_or((CommandKind::Run, ""));
             let target = target.trim().to_string();
-            let mut it = match kind {
+            match kind {
                 CommandKind::File | CommandKind::Folder => {
                     let base = target.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&target).to_string();
-                    let title = c.title.clone().filter(|t| !t.is_empty()).unwrap_or(base);
-                    let mut it = Item::new(if kind == CommandKind::File { Kind::File } else { Kind::Folder }, title, target.clone(), target);
+                    let mut it = Item::new(if kind == CommandKind::File { Kind::File } else { Kind::Folder }, &c.name, target.clone(), target);
                     it.args = ALIAS_ARG.into();
+                    if !base.eq_ignore_ascii_case(&c.name) {
+                        it.keys.push(base);
+                    }
                     it
                 }
                 _ => {
-                    let title = c.title.clone().unwrap_or_else(|| c.name.clone());
-                    let mut it = Item::new(Kind::Command, title, target.clone(), target);
+                    let mut it = Item::new(Kind::Command, &c.name, target.clone(), target);
                     it.args = if kind == CommandKind::Url { "url".into() } else { "run".into() };
                     it
                 }
-            };
-            it.keys = vec![c.name.clone()];
-            it
+            }
         })
         .collect()
 }
@@ -554,15 +553,17 @@ fn command_with_arg(text: &str, cfg: &Config) -> Option<Row> {
     if matches!(c.target(), Some((CommandKind::File | CommandKind::Folder, _))) {
         return None;
     }
-    let title = c.title.clone().unwrap_or_else(|| c.name.clone());
-    let (action, tag, icon) = if let Some(u) = &c.url {
-        (Action::OpenUrl(config::fill_query(u, &url_encode(rest))), "url", Icon::Web)
+    let (target, action, tag, icon) = if let Some(u) = &c.url {
+        let url = config::fill_query(u, &url_encode(rest));
+        let action = Action::OpenUrl(url.clone());
+        (url, action, "url", Icon::Web)
     } else {
         let r = c.run.clone().unwrap_or_default();
         let cmd = if c.takes_query() { config::fill_query(&r, rest) } else { format!("{r} {rest}") };
-        (Action::Run(cmd), "run", Icon::Kind(Kind::Command))
+        let action = Action::Run(cmd.clone());
+        (cmd, action, "run", Icon::Kind(Kind::Command))
     };
-    Some(Row { name: rest.to_string(), sub: title, sub_bold: vec![], sub_full_path: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0, parts: Default::default() })
+    Some(Row { name: c.name.clone(), sub: target, sub_bold: vec![], sub_full_path: None, tag, positions: vec![], action, learn_key: None, warn: false, icon, score: 0, parts: Default::default() })
 }
 
 /// `{q}`のある自作コマンドの行は, 名前の後ろの文字がないと開かない(K92).
@@ -1055,10 +1056,9 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
         for (h, learned) in cat.search_with_learning(prep, MAX_ROWS, |_| true, learn) {
             let item = &cat.items[h.index];
             let row = item_row(s, item, &h, learned, text_trim);
-            let command = if s == Source::Commands { ctx.config.command.get(h.index).map(|c| (c, item.target.as_str())) } else { None };
             // 空白を含む名前でも, コマンド全体に一致したらそのままの一致として扱う.
             let tier = if row.parts.exact > 0 { MatchTier::Direct } else { h.tier };
-            ranked.push((match_rank(tier, row.score, learned), row, command));
+            ranked.push((match_rank(tier, row.score, learned), row));
         }
     }
     // `file_scope`で選んだ索引の検索結果を画面の側から受け取る.
@@ -1066,7 +1066,7 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
         // アプリとして出したショートカット(デスクトップのものなど. K30)は, ファイルの行には出さない
         let app_paths: std::collections::HashSet<String> = ranked
             .iter()
-            .map(|(_, row, _)| row)
+            .map(|(_, row)| row)
             .filter(|r| r.tag == "app")
             .filter_map(|r| if let Icon::Path(p) = &r.icon { Some(p.to_lowercase()) } else { None })
             .collect();
@@ -1098,25 +1098,15 @@ fn build_normal(mode: Mode, text: &str, ctx: &Ctx, prep: &Prepared, file_hits: &
                 score: parts.total(),
                 parts,
             };
-            ranked.push((match_rank(h.tier, row.score, h.learn), row, None));
+            ranked.push((match_rank(h.tier, row.score, h.learn), row));
         }
     }
-    ranked.sort_by(|(a, a_row, _), (b, b_row, _)| b.cmp(a).then_with(|| a_row.name.len().cmp(&b_row.name.len())));
+    ranked.sort_by(|(a, a_row), (b, b_row)| b.cmp(a).then_with(|| a_row.name.len().cmp(&b_row.name.len())));
     // 同じものが2回出ないようにする(アプリの一覧とファイルの索引の両方にあるなど)
     let mut seen = std::collections::HashSet::new();
     let mut rows: Vec<_> = ranked.into_iter()
-        .filter(|(_, row, _)| row.learn_key.as_ref().map_or(true, |k| seen.insert(k.clone())))
-        .map(|(_, mut row, command)| {
-            // 検索用の名前での並びを保って, 表示は登録した語にする(K107).
-            if let Some((c, target)) = command {
-                if row.name != c.name {
-                    row.name.clone_from(&c.name);
-                    row.positions.clear();
-                }
-                row.sub = c.display_target(target);
-            }
-            row
-        })
+        .map(|(_, row)| row)
+        .filter(|row| row.learn_key.as_ref().map_or(true, |k| seen.insert(k.clone())))
         .collect();
 
     if mode == Mode::All {
@@ -1168,7 +1158,11 @@ mod tests {
         assert_eq!(rows[0].icon, Icon::Symbol(Sym::Apps));
         // 空にしたキーワード(WSL)は出さない
         assert!(!rows.iter().any(|r| r.name == "WSL"));
-        assert!(rows.iter().any(|r| r.name == "Saved results" && help::keyword_chip(r) == Some(("snap", true))));
+        let saved = rows.iter().find(|r| r.name == "Saved calculations").unwrap();
+        assert_eq!(saved.sub, "Calculation results saved with Ctrl+S");
+        assert_eq!(help::keyword_chip(saved), Some(("snap", true)));
+        let save_key = rows.iter().find(|r| r.name == "Ctrl+S").unwrap();
+        assert_eq!(save_key.sub, "Save the calculation result (see snap)");
         let lock = rows.iter().find(|r| r.name == "Lock").unwrap();
         assert_eq!((lock.tag, lock.icon.clone(), help::keyword_chip(lock)), ("system", Icon::Symbol(Sym::Lock), None));
         let key = rows.iter().find(|r| r.tag == "key").unwrap();
@@ -1180,7 +1174,7 @@ mod tests {
         // キーワードで絞れる
         let none = Catalog::new(vec![]);
         let snap = help::rows(&cfg, &help::HelpSources { system: &none, apps: &none, commands: &none }, vec![], "snap");
-        assert_eq!(snap[0].name, "Saved results");
+        assert_eq!(snap[0].name, "Saved calculations");
     }
     use crate::builtin;
     use crate::kill::{self, ExplorerFolder, Proc, WinInfo};
@@ -2000,14 +1994,16 @@ mod tests {
     fn commands_and_chatgpt() {
         let w = world();
         let (_, rows) = run(&w, "jira ABC-123");
-        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("ABC-123", "jira"));
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("jira", "https://jira.example.com/browse/ABC-123"));
         assert_eq!(rows[0].action, Action::OpenUrl("https://jira.example.com/browse/ABC-123".into()));
-        for query in ["dot", "Open dotfile"] {
-            let (_, rows) = run(&w, query);
-            assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("dot", r"Open dotfile · code C:\dot"));
-            assert_eq!(rows[0].tag, "run");
-            assert_eq!(rows[0].action, Action::Item { source: Source::Commands, index: 1 });
-        }
+        let (_, rows) = run(&w, "dot");
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("dot", r"code C:\dot"));
+        assert_eq!(rows[0].tag, "run");
+        assert_eq!(rows[0].action, Action::Item { source: Source::Commands, index: 1 });
+        assert!(!names(&run(&w, "Open dotfile").1).contains(&"dot"));
+        let (_, rows) = run(&w, "dot a.txt");
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("dot", r"code C:\dot a.txt"));
+        assert_eq!(rows[0].action, Action::Run(r"code C:\dot a.txt".into()));
         let (_, rows) = run(&w, "how to rename a branch");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tag, "ChatGPT");
@@ -2024,13 +2020,15 @@ mod tests {
         )).unwrap();
         w.cfg.command.extend(cfg.command);
         w.cmds = Catalog::new(command_items(&w.cfg));
-        let (_, rows) = run(&w, "mitsumori");
-        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str(), rows[0].tag), ("mitsumori", r"C:\work\見積.xlsx", "file"));
-        assert_eq!(rows[0].action, Action::Path(r"C:\work\見積.xlsx".into()));
-        assert_eq!(rows[0].icon, Icon::Path(r"C:\work\見積.xlsx".into()));
+        for query in ["mitsumori", "見積.xlsx"] {
+            let (_, rows) = run(&w, query);
+            assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str(), rows[0].tag), ("mitsumori", r"C:\work\見積.xlsx", "file"));
+            assert_eq!(rows[0].action, Action::Path(r"C:\work\見積.xlsx".into()));
+            assert_eq!(rows[0].icon, Icon::Path(r"C:\work\見積.xlsx".into()));
+        }
         for query in ["anken", "案件"] {
             let (_, rows) = run(&w, query);
-            assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str(), rows[0].tag), ("anken", r"案件 · D:\案件\", "folder"));
+            assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str(), rows[0].tag), ("anken", r"D:\案件\", "folder"));
             assert_eq!(rows[0].action, Action::Path(r"D:\案件\".into()));
         }
         let (_, rows) = run(&w, "proj");
@@ -2053,7 +2051,7 @@ mod tests {
         for (arg, encoded) in [("in:title", "in%3Atitle"), ("*.pdf", "%2A.pdf")] {
             let (mode, rows) = run(&w, &format!("gh {arg}"));
             assert_eq!(mode, Mode::All);
-            assert_eq!(names(&rows), vec![arg, "gh.pdf"]);
+            assert_eq!(names(&rows), vec!["gh", "gh.pdf"]);
             assert_eq!(rows[0].action, Action::OpenUrl(format!("https://example.com/search?q={encoded}")));
         }
     }
@@ -2077,6 +2075,7 @@ mod tests {
         let (_, rows) = run(&w, "ed");
         assert_eq!(rows[0].action, Action::Fill("ed ".into()));
         let (_, rows) = run(&w, "ed a.txt");
+        assert_eq!((rows[0].name.as_str(), rows[0].sub.as_str()), ("ed", "notepad a.txt"));
         assert_eq!(rows[0].action, Action::Run("notepad a.txt".into()));
         // `{q?}`: 名前だけでもすぐ開く(空で開くのは画面の側). 続けば入れて開く
         let (_, rows) = run(&w, "repos");
@@ -2101,7 +2100,7 @@ mod tests {
         assert_eq!(rows[0].tag, "file");
 
         let (_, rows) = run(&w, "report ext:pdf");
-        assert_eq!(names(&rows), vec!["ext:pdf", "annual_report.pdf"]);
+        assert_eq!(names(&rows), vec!["report", "annual_report.pdf"]);
         assert_eq!(rows[0].action, Action::OpenUrl("https://example.com/search?q=ext%3Apdf".into()));
     }
 
@@ -2165,7 +2164,7 @@ mod tests {
         }
         let (_, rows) = run(&w, "alias dot");
         assert_eq!(names(&rows), ["dot"]);
-        assert_eq!(rows[0].sub, r"Open dotfile · code C:\dot");
+        assert_eq!(rows[0].sub, r"code C:\dot");
         let (_, rows) = run(&w, "alias ppt");
         assert_eq!(names(&rows), ["ppt → PowerPoint"]);
         let Action::Alias { query: false, then, .. } = &rows[0].action else { panic!("{:?}", rows[0].action) };
@@ -2259,7 +2258,7 @@ mod tests {
     #[test]
     fn item_score_parts_include_exact_command_and_learning() {
         let mut w = world();
-        let key = w.cmds.items.iter().find(|it| it.name == "Open dotfile").unwrap().learn_key();
+        let key = w.cmds.items.iter().find(|it| it.name == "dot").unwrap().learn_key();
         w.learn.record("dot", &key, 0);
 
         let (_, rows) = run(&w, "dot");

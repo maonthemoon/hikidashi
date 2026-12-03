@@ -295,9 +295,9 @@ pub enum KeyAction {
 pub struct Command {
     /// 打つ名前(例: `jira`)
     pub name: String,
-    /// エイリアスの補足名. 続きの文字を打った行では2行目に出す. 省略するとその行の2行目は`name`
-    #[serde(default)]
-    pub title: Option<String>,
+    /// 前の版の表示名は読み捨てる(K109)
+    #[serde(default, rename = "title")]
+    _title: IgnoredAny,
     /// URLのひな形. `{q}`に名前の後ろの文字が入る(例: `jira ABC-123`). `{q}`は続きが必須, `{q?}`は空でもよい(K92)
     #[serde(default)]
     pub url: Option<String>,
@@ -322,14 +322,6 @@ pub enum CommandKind {
 }
 
 impl Command {
-    /// 一覧の2行目に出す補足名と開く対象
-    pub(crate) fn display_target(&self, target: &str) -> String {
-        match self.title.as_deref().filter(|t| !t.is_empty()) {
-            Some(title) => format!("{title} · {target}"),
-            None => target.to_string(),
-        }
-    }
-
     /// 中身のある欄の種類と値. どれもなければ`None`
     pub fn target(&self) -> Option<(CommandKind, &str)> {
         [(CommandKind::Url, &self.url), (CommandKind::Run, &self.run), (CommandKind::File, &self.file), (CommandKind::Folder, &self.folder)]
@@ -719,20 +711,15 @@ pub fn to_toml(c: &Config) -> String {
     if c.command.is_empty() {
         line("# [[command]]");
         line("# name = \"jira\"");
-        line("# title = \"Open Jira issue\"");
         line("# url = \"https://jira.example.com/browse/{q}\"");
         line("#");
         line("# [[command]]");
         line("# name = \"dot\"");
-        line("# title = \"Open dotfile in VS Code\"");
         line("# run = 'code \"C:\\Users\\me\\project\\work\\dotfile\"'");
     }
     for cmd in &c.command {
         line("[[command]]");
         line(&format!("name = {}", q(&cmd.name)));
-        if let Some(t) = &cmd.title {
-            line(&format!("title = {}", q(t)));
-        }
         if let Some(u) = &cmd.url {
             line(&format!("url = {}", q(u)));
         }
@@ -1002,8 +989,8 @@ mod tests {
         let mut c = Config::default();
         c.alias.insert("ppt".into(), "PowerPoint".into());
         c.alias.insert("ワード".into(), "Word".into());
-        c.command.push(Command { name: "jira".into(), title: Some("Open \"Jira\"".into()), url: Some("https://x/{q}".into()), ..Default::default() });
-        c.command.push(Command { name: "dot".into(), title: None, url: None, run: Some(r#"code "C:\Users\me\dot""#.into()), ..Default::default() });
+        c.command.push(Command { name: "jira".into(), url: Some("https://x/{q}".into()), ..Default::default() });
+        c.command.push(Command { name: "dot".into(), run: Some(r#"code "C:\Users\me\dot""#.into()), ..Default::default() });
         c.command.push(Command { name: "mitsumori".into(), file: Some(r"C:\Users\me\見積.xlsx".into()), ..Default::default() });
         c.command.push(Command { name: "anken".into(), folder: Some(r"D:\案件".into()), ..Default::default() });
         c.files.roots.push(r"D:\work".into());
@@ -1021,6 +1008,18 @@ mod tests {
         let text = to_toml(&c);
         assert_eq!(Config::parse(&text).unwrap(), c, "{text}");
         assert!(text.contains(r"roots = ['%USERPROFILE%', 'D:\work']"), "{text}");
+    }
+
+    #[test]
+    fn legacy_command_title_is_read_and_omitted_on_save() {
+        let cfg = Config::parse("[[command]]\nname = 'k91web'\ntitle = 'Search k91'\nurl = 'https://example.com/'\n").unwrap();
+        assert_eq!(cfg.command[0].name, "k91web");
+        assert_eq!(cfg.command[0].target(), Some((CommandKind::Url, "https://example.com/")));
+        let saved = to_toml(&cfg);
+        assert!(!saved.contains("title ="));
+        assert!(!saved.contains("Search k91"));
+        assert!(!template().contains("# title ="));
+        assert_eq!(Config::parse(&saved).unwrap(), cfg);
     }
 
     #[test]
