@@ -22,8 +22,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+      # mingw-w64のパッケージはキャッシュに残し, 次からはネットから取らずに入れる. 2026-12-04に, azureのミラーからの
+      # 取り寄せが34〜38分かかった(ふだんは17秒)ため. キャッシュはrunnerのOSの版ごと(版が変われば取り直す)
+      - name: mingw-w64のキャッシュの名前
+        id: mingw-key
+        run: echo "key=mingw-debs-$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/mingw-debs
+          key: ${{ steps.mingw-key.outputs.key }}
+          restore-keys: mingw-debs-
       - name: Install mingw-w64
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 zip
+        run: |
+          if ls ~/mingw-debs/*.deb > /dev/null 2>&1 && sudo dpkg -i ~/mingw-debs/*.deb && command -v zip > /dev/null; then
+            echo "mingw-w64をキャッシュから入れた"
+          else
+            # キャッシュがない, またはOSの版が変わって入らなかった. ネットから取り, 取ったパッケージを残す(-fで, dpkgが入れかけた分も直す)
+            rm -rf ~/mingw-debs && mkdir -p ~/mingw-debs/partial
+            sudo apt-get update
+            sudo apt-get install -y -f -o Dir::Cache::archives="$HOME/mingw-debs" -o APT::Keep-Downloaded-Packages=true gcc-mingw-w64-x86-64 zip
+            sudo rm -rf ~/mingw-debs/partial ~/mingw-debs/lock && sudo chown -R "$USER" ~/mingw-debs
+            echo "MINGW_SAVE=1" >> "$GITHUB_ENV"
+          fi
+      - if: env.MINGW_SAVE == '1'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/mingw-debs
+          key: ${{ steps.mingw-key.outputs.key }}
       - name: Run tests
         run: cargo test --locked
       - name: Read version
