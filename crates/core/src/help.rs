@@ -178,7 +178,7 @@ fn calc_entries(prefix: &str) -> impl Iterator<Item = Entry> + '_ {
         ("10nH@2.4G", "Reactance at a frequency", "リアクタンス rf"),
         ("10nH 1pF", "Resonant frequency", "共振 rf"),
         ("(1+2)*3/4", "Arithmetic", "四則演算 電卓"),
-        ("mipi sa=6 addr=1C data=38", "MIPI RFFE bit sequence (extension)", "rffe rf"),
+        ("mipi 6 w 1C 38", "MIPI RFFE bit sequence (extension)", "rffe rf"),
     ];
     examples.into_iter().map(move |(name, sub, alias)| {
         Entry::new(name, sub, "calc", Icon::Calc, Action::Fill(format!("{prefix} {name}")), &format!("計算 {alias}"))
@@ -539,7 +539,7 @@ mod tests {
             "100||7.958nH@2G",
             "10nH@2.4G",
             "10nH 1pF",
-            "mipi sa=6 addr=1C data=38",
+            "mipi 6 w 1C 38",
         ]);
         let calc = build(&cfg, " ?  計算 ");
         assert_eq!(calc.len(), 14);

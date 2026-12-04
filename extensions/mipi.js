@@ -1,42 +1,47 @@
-// MIPI RFFEのコマンドを読み解く拡張(規格の読み解きだけ). 計算のモード(`= `)の中でも, ふだんの検索でも使える.
-//   mipi 01100101110010011100000       ビット列(最後のBまで) -> フレームとビットの分解
-//   mipi sa=6 addr=1C data=38           値(16進) -> ビット列. 順番は自由. cmd=を省くと, 使えるコマンドを全部出す
-//   mipi                                クリップボードのビット列か表(SCLKの列とデータの列)を読む. なければコマンドの一覧
-// Masked Writeのコマンドの8ビットは公開されていないので持たない. config.tomlの[ext.mipi] masked_write に書くと使える.
+// MIPI RFFEのコマンドを読み解く拡張. 計算のモード(`= `)の中でも, ふだんの検索でも使える.
+//   mipi 10 0110 010 11100 1 00111000 0 0  SSCから最後のBまでのビット列を読み解く
+//   mipi 6 w 1C 38                        SA, 種類, アドレス, データを指定してビット列を作る
+//   mipi 6 er 3 1C FFFFFFFF               BCはバイト数−1. 名前付きの欄(addr=1Cなど)も使える
+//   mipi                                  クリップボードのビット列か表(SCLKの列とデータの列)を読む
+// Masked Writeはconfig.tomlの[ext.mipi] masked_write にコマンドの8ビットを書いたときだけ使える.
 export const meta = { title: "MIPI RFFE", keyword: "mipi", clipboard: true, calc: true };
 
-const REG_NAMES = { 0x1c: "PM_TRIG", 0x1d: "PRODUCT_ID", 0x1e: "MANUFACTURER_ID", 0x1f: "MAN_USID" };
-const PWR_MODES = ["Active", "Startup", "Low Power", "Reserved"];
+const SSC = "10";
 const CMDS = [
-  { key: "w0", title: "Register 0 Write", need: ["sa", "data"] },
-  { key: "w", title: "Register Write", need: ["sa", "addr", "data"] },
-  { key: "r", title: "Register Read", need: ["sa", "addr"] },
-  { key: "ew", title: "Extended Register Write", need: ["sa", "addr", "data"] },
-  { key: "er", title: "Extended Register Read", need: ["sa", "addr"] },
-  { key: "ewl", title: "Extended Register Write Long", need: ["sa", "addr", "data"] },
-  { key: "erl", title: "Extended Register Read Long", need: ["sa", "addr"] },
-  { key: "mw", title: "Masked Write", need: ["sa", "addr", "mask", "data"] },
+  { key: "w0", title: "Register 0 Write", fields: ["data"] },
+  { key: "w", title: "Register Write", fields: ["addr", "data"], addr: "1F" },
+  { key: "r", title: "Register Read", fields: ["addr", "data"], addr: "1F", read: true },
+  { key: "ew", title: "Extended Register Write", fields: ["bc", "addr", "data"], addr: "FF", bc: 0xf },
+  { key: "er", title: "Extended Register Read", fields: ["bc", "addr", "data"], addr: "FF", bc: 0xf, read: true },
+  { key: "ewl", title: "Extended Register Write Long", fields: ["bc", "addr", "data"], addr: "FFFF", bc: 7 },
+  { key: "erl", title: "Extended Register Read Long", fields: ["bc", "addr", "data"], addr: "FFFF", bc: 7, read: true },
+  { key: "mw", title: "Masked Write", fields: ["addr", "mask", "data"], addr: "FF" },
 ];
-const KEYS = { cmd: "Command", sa: "Slave address (hex, 0 to F)", addr: "Register address (hex)", data: "Data (hex, one or more bytes)", mask: "Mask (hex). Bits that are 0 are written", bytes: "Number of bytes to read" };
+const EXAMPLE = "Example: mipi 6 er 3 1C FFFFFFFF";
+const SA_HELP = "SA · Slave address (hex, 0 to F). Or type bits from the SSC 10";
+const SSC_HELP = "Type the bits from the SSC 10";
 
 const bin = (n, w) => n.toString(2).padStart(w, "0");
-const hex = (n, w) => "0x" + n.toString(16).toUpperCase().padStart(w || 1, "0");
+const upperHex = (n) => n.toString(16).toUpperCase();
+const hex = (n, w = 1) => "0x" + upperHex(n).padStart(w, "0");
 const ones = (s) => s.split("").filter((c) => c === "1").length;
-// 奇数パリティ: パリティを含めたフレームの1の数が奇数になる値(コマンドフレームはSAも含む13ビット)
+// コマンドフレームはSAも含めた13ビットで奇数パリティを取る.
 const parityOf = (s) => (ones(s) % 2 === 0 ? "1" : "0");
-const regLabel = (a, w) => hex(a, w) + (REG_NAMES[a] ? " " + REG_NAMES[a] : "");
-const pmTrig = (d) => `${PWR_MODES[d >> 6]}, mask ${bin((d >> 3) & 7, 3)}, trig ${bin(d & 7, 3)}`;
-const maskCmd = (ctx) => {
-  const v = String((ctx.options || {}).masked_write || "").replace(/[\s_]/g, "");
-  return /^[01]{8}$/.test(v) ? v : "";
-};
-const titleOf = (key) => CMDS.find((c) => c.key === key).title;
+const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const lengthText = (n) => `SSC + ${count(n, "bit")}`;
+const seg = (label, bits, kind) => ({ label, bits, kind });
+const onlyBits = (s) => /^[01_\s]+$/.test(s) && /[01]/.test(s);
+const clean = (s) => s.replace(/[\s_]/g, "");
+
+function maskCmd(ctx) {
+  const bits = clean(String((ctx.options || {}).masked_write || ""));
+  return /^[01]{8}$/.test(bits) ? bits : "";
+}
 
 // コマンドフレームの8ビットから, 種類とこのあとの並びを決める
 function plan(body, mask) {
-  const seg = (label, bits, kind) => ({ label, bits, kind });
   if (mask && body === mask) return { key: "mw", segs: [seg("CMD", body, "cmd")], frames: ["addr", "mask", "data", "B"] };
-  if (body[0] === "1") return { key: "w0", segs: [seg("CMD", "1", "cmd"), seg("DATA", body.slice(1), "data")], frames: ["B"], addr: 0, data7: parseInt(body.slice(1), 2) };
+  if (body[0] === "1") return { key: "w0", segs: [seg("CMD", "1", "cmd"), seg("DATA", body.slice(1), "data")], frames: ["B"], data7: parseInt(body.slice(1), 2) };
   if (body.startsWith("010") || body.startsWith("011")) {
     const read = body[2] === "1";
     const p = { key: read ? "r" : "w", segs: [seg("CMD", body.slice(0, 3), "cmd"), seg("ADDR", body.slice(3), "addr")], addr: parseInt(body.slice(3), 2) };
@@ -53,7 +58,7 @@ function plan(body, mask) {
   const addr = ext ? ["addr"] : ["addr", "addr"];
   return {
     key: (read ? "er" : "ew") + (long ? "l" : ""),
-    segs: [seg("CMD", body.slice(0, cut), "cmd"), seg("BC", body.slice(cut), "cmd")],
+    segs: [seg("CMD", body.slice(0, cut), "cmd"), seg("BC", body.slice(cut), "bc")],
     bytes: n,
     long,
     frames: read ? [...addr, "B", ...data, "B"] : [...addr, ...data, "B"],
@@ -61,156 +66,208 @@ function plan(body, mask) {
 }
 
 const LABELS = { addr: "ADDRESS", mask: "MASK", data: "DATA" };
+const FRAME_NAMES = { cmd: "Command frame", addr: "Address frame", mask: "Mask frame", data: "Data frame" };
 
-// ビット列を規格どおりに分ける. framesは{kind, segs, bits, par, want}. 足りない, 余る, Bが0でないはerrorsに入れる
-function decode(bits, mask) {
+// SSCのあとのビットをフレームに分ける. 打ちかけのフレームも帯に残す.
+function decode(sequence, mask) {
+  const bits = sequence.slice(2);
+  const ssc = sequence.slice(0, 2);
+  const sscBad = !SSC.startsWith(ssc);
   const frames = [];
-  const errors = [];
-  const r = { frames, errors, data: [], mode: "", sa: "" };
+  const errors = sscBad ? [{ title: "The SSC must be 10", sub: SSC_HELP }] : [];
+  const r = { ssc, sscBad, frames, errors, data: [], length: bits.length };
   if (bits.length < 13) {
-    errors.push({ title: `${13 - bits.length} more bits for the command frame`, sub: `The command frame is 13 bits (SA 4, command 8, parity 1). ${bits.length} typed` });
-    if (bits.length >= 4) r.sa = hex(parseInt(bits.slice(0, 4), 2));
+    frames.push({
+      kind: "cmd",
+      segs: [
+        seg("SA", bits.slice(0, 4), "sa"),
+        seg("CMD", bits.slice(4, 12), "cmd"),
+        seg("P", bits.slice(12), "p"),
+      ].filter((s) => s.bits),
+    });
+    r.next = bits.length < 4 ? "SA" : bits.length < 12 ? "command" : "P";
     return r;
   }
-  const frame = (kind, segs, s) => {
-    const body = s.slice(0, -1);
+
+  const frame = (kind, segs, s, number = "") => {
+    const want = parityOf(s.slice(0, -1));
     const p = s.slice(-1);
-    const want = parityOf(body);
-    frames.push({ kind, segs: [...segs, { label: "P", bits: p, kind: "p" }], bits: s, ok: p === want, want });
+    frames.push({ kind, segs: [...segs, seg("P", p, "p")], bits: s, bad: p !== want, want, number });
   };
   const sab = bits.slice(0, 4);
+  const body = bits.slice(4, 12);
+  const pl = plan(body, mask);
   r.sa = hex(parseInt(sab, 2));
-  const pl = plan(bits.slice(4, 12), mask);
+  const command = pl ? pl.segs : [seg("CMD", body, "cmd")];
+  frame("cmd", [seg("SA", sab, "sa"), ...command], bits.slice(0, 13));
   if (!pl) {
-    frame("cmd", [{ label: "SA", bits: sab, kind: "sa" }, { label: "CMD", bits: bits.slice(4, 12), kind: "cmd" }], bits.slice(0, 13));
-    errors.push({ title: "Unknown command", sub: `Command bits ${bits.slice(4, 12)}` });
+    errors.push({ title: "Unknown command", sub: `Command bits ${body}` });
     return r;
   }
-  r.key = pl.key;
-  r.mode = titleOf(pl.key);
-  r.bytes = pl.bytes;
-  frame("cmd", [{ label: "SA", bits: sab, kind: "sa" }, ...pl.segs], bits.slice(0, 13));
+
+  r.cmd = CMDS.find((c) => c.key === pl.key);
+  r.bytes = pl.bytes || 1;
   if (pl.data7 !== undefined) r.data.push(pl.data7);
-  let addrBits = pl.addr === undefined ? "" : null;
   if (pl.addr !== undefined) r.addr = pl.addr;
-  const total = 13 + pl.frames.reduce((n, f) => n + (f === "B" ? 1 : 9), 0);
+
+  const frameLength = (n, f) => n + (f === "B" ? 1 : 9);
+  const total = 13 + pl.frames.reduce(frameLength, 0);
+  const half = 13 + pl.frames.slice(0, pl.frames.indexOf("B") + 1).reduce(frameLength, 0);
   r.total = total;
+  r.commandOnly = half < total && bits.length === half;
+  let addrBits = "";
   let pos = 13;
-  // 読みは, コマンドの側(データの前のBまで)だけでもよい
-  const half = 13 + pl.frames.slice(0, pl.frames.indexOf("B") + 1).reduce((n, f) => n + (f === "B" ? 1 : 9), 0);
-  const commandOnly = half < total && bits.length === half;
   for (const f of pl.frames) {
     const n = f === "B" ? 1 : 9;
-    if (pos + n > bits.length) break;
-    const s = bits.substr(pos, n);
+    const s = bits.slice(pos, pos + n);
+    if (s.length < n) {
+      if (s) frames.push({ kind: f, segs: [seg(LABELS[f], s, f)] });
+      break;
+    }
     pos += n;
     if (f === "B") {
-      frames.push({ kind: "b", segs: [{ label: "B", bits: s, kind: "b" }], bits: s, ok: s === "0" });
+      frames.push({ kind: "b", segs: [seg("B", s, "b")], bad: s !== "0" });
       if (s !== "0") errors.push({ title: "B must be 0", sub: "The bus park cycle is 0" });
       continue;
     }
-    frame(f, [{ label: LABELS[f], bits: s.slice(0, 8), kind: f }], s);
-    const v = parseInt(s.slice(0, 8), 2);
-    frames[frames.length - 1].value = v;
-    if (f === "addr") addrBits += s.slice(0, 8);
-    else if (f === "mask") r.mask = v;
-    else r.data.push(v);
+    const field = s.slice(0, 8);
+    const v = parseInt(field, 2);
+    let number = "";
+    if (f === "addr") {
+      if (pl.long) number = ` ${1 + addrBits.length / 8}`;
+      addrBits += field;
+    } else if (f === "mask") r.mask = v;
+    else {
+      if (r.bytes > 1) number = ` ${r.data.length + 1}`;
+      r.data.push(v);
+    }
+    frame(f, [seg(LABELS[f], field, f)], s, number);
   }
   if (addrBits && (!pl.long || addrBits.length === 16)) r.addr = parseInt(addrBits, 2);
-  r.used = pos;
-  if (commandOnly) r.commandOnly = true;
-  else if (bits.length < total) {
-    const left = total - bits.length;
-    errors.push({ title: `${left} more bit${left > 1 ? "s" : ""}${left === 1 ? " (the last B)" : ""}`, sub: `${r.mode} is ${total} bits. ${bits.length} typed`, short: true });
-  } else if (bits.length > total) errors.push({ title: `${bits.length - total} extra bit${bits.length - total > 1 ? "s" : ""}`, sub: `${r.mode} is ${total} bits. ${bits.length} typed` });
+
+  if (!r.commandOnly && bits.length !== total) {
+    const diff = total - bits.length;
+    const title = diff > 0
+      ? count(diff, "more bit") + (diff === 1 ? " (the last B)" : "")
+      : count(-diff, "extra bit");
+    const sub = `${r.cmd.title} is ${lengthText(total)}. SSC + ${bits.length} typed`;
+    errors.push({ title, sub: sub + (sscBad ? ` · ${SSC_HELP}` : ""), length: true });
+  }
   return r;
 }
 
-const addrText = (r) => (r.addr === undefined ? "" : regLabel(r.addr, r.key === "ewl" || r.key === "erl" ? 4 : 2));
-const isRead = (r) => /Read/.test(r.mode);
-function describe(r) {
-  let s = `SA ${r.sa}`;
-  if (r.addr !== undefined) s += ` · ${addrText(r)}`;
-  if (r.mask !== undefined) s += ` · mask ${bin(r.mask, 8)}`;
-  if (r.data.length) s += ` ${isRead(r) ? "→" : "←"} ${r.data.map((v) => hex(v, 2)).join(" ")}`;
-  else if (r.bytes && isRead(r)) s += ` · ${r.bytes} byte${r.bytes > 1 ? "s" : ""}`;
-  if (r.addr === 0x1c && r.data.length === 1 && r.mask === undefined) s += ` · ${pmTrig(r.data[0])}`;
-  return s;
-}
-const grouped = (r) => r.frames.map((f) => f.segs.map((s) => s.bits).join(" ")).join("  ");
-const parityOk = (r) => r.frames.every((f) => f.ok);
+const addrText = (r) => hex(r.addr, r.cmd.addr.length === 4 ? 4 : 2);
+const dataText = (r) => r.data.map((v) => hex(v, 2)).join(" ");
+const errorRow = (title, subtitle) => ({ title, subtitle, copy: "", bad: true });
+const copyItem = (label, copy) => ({ label, copy });
 
-// 帯(1行に入る幅で分ける). 初めの行はSSC, コマンド, アドレスと, データ3つまで. 次の行からはデータ6つずつ
-function bandRows(r, copy) {
+function describe(r) {
+  let title = `${r.cmd.title} · SA ${r.sa}`;
+  if (r.addr !== undefined) title += ` · Addr ${addrText(r)}`;
+  if (r.mask !== undefined) title += ` · Mask ${hex(r.mask, 2)}`;
+  if (r.data.length) title += ` · ${r.cmd.read ? "Read data" : "Data"} ${dataText(r)}`;
+  else if (r.commandOnly) title += ` · ${count(r.bytes, "byte")}`;
+  return title;
+}
+
+function parityErrors(r) {
+  return r.frames
+    .filter((f) => f.bad && f.want !== undefined)
+    .map((f) => `${FRAME_NAMES[f.kind]}${f.number}: P should be ${f.want}`);
+}
+
+function bitCopies(r, bits) {
+  const copies = [copyItem(`Copy bits  ${bits}`, bits), copyItem("Copy command frame", r.frames[0].bits)];
+  if (r.addr !== undefined) {
+    const address = addrText(r);
+    copies.push(copyItem(`Copy address  ${address}`, address));
+  }
+  if (r.mask !== undefined) {
+    const mask = hex(r.mask, 2);
+    copies.push(copyItem(`Copy mask  ${mask}`, mask));
+  }
+  if (r.data.length) {
+    const data = dataText(r);
+    copies.push(copyItem(`Copy data  ${data}`, data));
+  }
+  return copies;
+}
+
+// 初めの行はSSC, コマンド, アドレスなどとデータ3つまで. 次の行からはデータ6つずつ.
+function bandRows(r, fields = { copy: "" }) {
   const rows = [];
-  let cur = [{ label: "SSC", bits: "", kind: "b" }];
+  let band = [{ ...seg("SSC", r.ssc, "ssc"), bad: r.sscBad }];
+  const add = () => rows.push({ title: band.map((s) => s.bits).join(" "), subtitle: "", ...fields, band });
   let data = 0;
   let max = 3;
   for (const f of r.frames) {
-    if (f.kind === "data" && data === max) {
-      rows.push(cur);
-      cur = [];
-      data = 0;
-      max = 6;
+    if (f.kind === "data") {
+      if (data === max) {
+        add();
+        band = [];
+        data = 0;
+        max = 6;
+      }
+      data++;
     }
-    if (f.kind === "data") data++;
-    f.segs.forEach((s, i) => cur.push({ label: s.label, bits: s.bits, kind: s.kind, gap: i === 0 && cur.length > 0, bad: !f.ok }));
+    f.segs.forEach((s, i) => band.push({ ...s, gap: i === 0, bad: f.bad }));
   }
-  rows.push(cur);
-  return rows.map((band) => ({ title: band.map((s) => s.bits || s.label).join(" "), subtitle: "", copy, band }));
-}
-
-// 1つのコマンドの分解: 帯, まとめ, 誤り, フレームごとの行
-function breakdown(r, copy, from) {
-  if (!r.frames.length) return r.errors.map((e) => ({ title: e.title, subtitle: e.sub, copy: "", bad: true }));
-  const rows = bandRows(r, copy);
-  const d = describe(r);
-  rows.push({ title: r.mode || "Unknown command", subtitle: (from ? from + " · " : "") + d + (r.total ? ` · ${r.commandOnly ? copy.length + " bits (command only)" : r.total + " bits"}` : ""), copy: r.mode ? `${r.mode} · ${d}` : d });
-  for (const e of r.errors) rows.push({ title: e.title, subtitle: e.sub, copy: "", bad: true });
-  let n = 0;
-  for (const f of r.frames) {
-    if (f.kind === "b") continue;
-    const par = f.ok ? "parity OK" : `parity NG · P should be ${f.want}`;
-    const sub = f.segs.map((s) => s.bits).join(" ") + " · " + par;
-    if (f.kind === "cmd") {
-      const inner = r.key === "w0" ? ` · data ${hex(r.data[0], 2)}` : r.key === "w" || r.key === "r" ? ` · ${addrText(r)}` : r.bytes ? ` · BC ${r.bytes - 1} (${r.bytes} byte${r.bytes > 1 ? "s" : ""})` : "";
-      rows.push({ title: `Command frame   SA ${r.sa} · ${r.mode || "unknown"}${inner}`, subtitle: sub, copy: f.bits, bad: !f.ok });
-    } else if (f.kind === "addr") rows.push({ title: `Address frame   ${hex(f.value, 2)}${REG_NAMES[r.addr] && r.addr === f.value ? " " + REG_NAMES[r.addr] : ""}`, subtitle: sub, copy: hex(f.value, 2), bad: !f.ok });
-    else if (f.kind === "mask") rows.push({ title: `Mask frame   ${hex(f.value, 2)}`, subtitle: sub + " · 0 = write", copy: hex(f.value, 2), bad: !f.ok });
-    else {
-      const many = r.data.length > 1 ? ` ${n}` : "";
-      n++;
-      const note = r.addr === 0x1c && r.data.length === 1 && r.mask === undefined ? ` · ${pmTrig(f.value)}` : "";
-      rows.push({ title: `${isRead(r) ? "Read data" : "Data"} frame${many}   ${hex(f.value, 2)}`, subtitle: sub + note, copy: hex(f.value, 2), bad: !f.ok });
-    }
-  }
+  add();
   return rows;
 }
 
-// 値からビット列を作る. 作れなければ理由をthrowする
-function encode(key, v, mask) {
-  const out = [];
+function breakdown(bits, mask, from = "") {
+  const r = decode(bits, mask);
+  const errors = r.errors.map((e) => errorRow(e.title, e.sub));
+  if (r.next) {
+    const left = 13 - r.length;
+    const subtitle = `${count(left, "more bit")} for the command frame (SA 4, command 8, parity 1)`;
+    return [...bandRows(r), { title: `Next: ${r.next}`, subtitle, copy: "" }, ...errors];
+  }
+  if (!r.cmd) return [...bandRows(r), ...errors];
+
+  const title = describe(r);
+  const parity = parityErrors(r);
+  const copies = [copyItem(`Copy  ${title}`, title), ...bitCopies(r, SSC + bits.slice(2))];
+  const summary = {
+    title,
+    subtitle: [
+      from,
+      lengthText(r.commandOnly ? r.length : r.total) + (r.commandOnly ? " (command only)" : ""),
+      parity.length ? "parity NG" : "parity OK",
+      ...parity,
+    ].filter(Boolean).join(" · "),
+    copy: title,
+    copies,
+  };
+  return [...bandRows(r, { copy: title, copies }), summary, ...errors];
+}
+
+// 入力を検査してから, 各フレームに奇数パリティを付けて連結する.
+function encode(c, v, mask) {
+  const out = [SSC];
   const put = (b) => out.push(b + parityOf(b));
   const sa = bin(v.sa, 4);
-  const read = key === "r" || key === "er" || key === "erl";
   const data = v.data || [];
-  const n = read ? v.bytes || data.length || 1 : data.length;
-  if (read && data.length && data.length !== n) throw `bytes=${n} and data= have different lengths`;
-  if (key === "w0") {
-    if (v.addr !== undefined && v.addr !== 0) throw "Register 0 Write has no address";
-    if (n !== 1 || data[0] > 0x7f) throw "data is 7 bits (up to 7F)";
+  if (c.key === "w0") {
     put(sa + "1" + bin(data[0], 7));
     return out.join("") + "0";
   }
-  const lim = { w: 0x1f, r: 0x1f, ew: 0xff, er: 0xff, ewl: 0xffff, erl: 0xffff, mw: 0xff }[key];
-  if (v.addr > lim) throw `addr is up to ${lim.toString(16).toUpperCase()}`;
-  const maxN = { w: 1, r: 1, ew: 16, er: 16, ewl: 8, erl: 8, mw: 1 }[key];
-  if (n < 1 || n > maxN) throw maxN === 1 ? "1 byte only" : `1 to ${maxN} bytes`;
-  if (key === "w" || key === "r") put(sa + (read ? "011" : "010") + bin(v.addr, 5));
-  else if (key === "ew" || key === "er") put(sa + (read ? "0010" : "0000") + bin(n - 1, 4)), put(bin(v.addr, 8));
-  else if (key === "ewl" || key === "erl") put(sa + (read ? "00111" : "00110") + bin(n - 1, 3)), put(bin(v.addr >> 8, 8)), put(bin(v.addr & 0xff, 8));
-  else put(sa + mask), put(bin(v.addr, 8)), put(bin(v.mask, 8));
-  if (read) {
+  if (c.key === "w" || c.key === "r") {
+    put(sa + (c.read ? "011" : "010") + bin(v.addr, 5));
+  } else if (c.bc === 0xf) {
+    put(sa + (c.read ? "0010" : "0000") + bin(v.bc, 4));
+    put(bin(v.addr, 8));
+  } else if (c.bc === 7) {
+    put(sa + (c.read ? "00111" : "00110") + bin(v.bc, 3));
+    put(bin(v.addr >> 8, 8));
+    put(bin(v.addr & 0xff, 8));
+  } else {
+    put(sa + mask);
+    put(bin(v.addr, 8));
+    put(bin(v.mask, 8));
+  }
+  if (c.read) {
     out.push("0");
     if (!data.length) return out.join("");
   }
@@ -218,128 +275,204 @@ function encode(key, v, mask) {
   return out.join("") + "0";
 }
 
-// `sa=6`などを読む. {vals, bad}
-function parseArgs(tokens) {
-  const v = {};
-  for (const t of tokens) {
-    const m = /^([a-z]+)=(.*)$/i.exec(t);
-    if (!m || !KEYS[m[1].toLowerCase()]) return { v, bad: `${t}: use sa= addr= data= (hex)` };
-    const k = m[1].toLowerCase();
-    const s = m[2];
-    if (s === "") continue;
-    if (k === "cmd") {
-      const c = CMDS.find((x) => x.key === s.toLowerCase());
-      if (!c) return { v, bad: `cmd=${s}: unknown command` };
-      v.cmd = c.key;
-      continue;
-    }
-    const parts = s.split(",").filter((x) => x !== "").map((x) => x.replace(/^0x/i, ""));
-    if (!parts.length || !parts.every((x) => /^[0-9a-f]+$/i.test(x))) return { v, bad: `${k}=${s}: hex only` };
-    if (k === "data") {
-      v.data = [];
-      for (const x of parts) {
-        const e = x.length % 2 ? "0" + x : x;
-        for (let i = 0; i < e.length; i += 2) v.data.push(parseInt(e.substr(i, 2), 16));
-      }
-      continue;
-    }
-    if (parts.length > 1) return { v, bad: `${k}=${s}: one value` };
-    const n = k === "bytes" ? parseInt(parts[0], 10) : parseInt(parts[0], 16);
-    if (Number.isNaN(n)) return { v, bad: `${k}=${s}` };
-    if (k === "sa" && n > 0xf) return { v, bad: "sa is 0 to F" };
-    if (k === "mask" && n > 0xff) return { v, bad: "mask is up to FF" };
-    if (k === "addr" && n > 0xffff) return { v, bad: "addr is up to FFFF" };
-    v[k] = n;
-  }
-  return { v };
+function fieldLabel(c, field) {
+  if (field === "bc" && c.read) return "[BC]";
+  if (field === "data" && c.bc !== undefined) return "DATA…";
+  return field.toUpperCase();
 }
 
-function cmdRows(prefix, typed, mask) {
-  return CMDS.filter((c) => (c.key !== "mw" || mask) && c.key.startsWith(typed)).map((c) => ({
-    title: `cmd=${c.key}`,
-    subtitle: `${c.title} · ${c.need.map((k) => k + "=").join(" ")}`,
-    fill: `${prefix}cmd=${c.key} `,
+function fieldHelp(c, field) {
+  const maxBytes = c.bc + 1;
+  if (field === "bc") return `BC · Byte count − 1 (hex, 0 to ${upperHex(c.bc)})`;
+  if (field === "addr") return `ADDR · Register address (hex, ${"0".repeat(c.addr.length)} to ${c.addr})`;
+  if (field === "mask") return "MASK · Mask (hex, 00 to FF). Bits that are 0 are written";
+  if (c.read) return "DATA · Read data (hex, optional)";
+  const range = c.bc !== undefined ? `1 to ${maxBytes} bytes` : c.key === "w0" ? "00 to 7F" : "00 to FF";
+  return `DATA · Write data (hex, ${range})`;
+}
+
+function guideRow(guide, subtitle, complete, tab) {
+  return {
+    title: guide.map((g) => g.text).join(" "),
+    guide,
+    subtitle: subtitle + (tab ? ` · Tab: ${tab}=` : ""),
+    complete,
+    copy: "",
+  };
+}
+
+function saGuide(input, named, hasValue) {
+  const tab = named && !hasValue ? "" : hasValue ? "cmd" : "sa";
+  const guide = [{ text: "SA", state: "now" }, { text: "CMD", state: "" }, { text: "…", state: "" }];
+  const complete = tab ? input + (hasValue ? " " : "") + tab + "=" : undefined;
+  return guideRow(guide, SA_HELP, complete, tab);
+}
+
+function availableCommands(mask) {
+  return CMDS.filter((c) => c.key !== "mw" || mask);
+}
+
+function cmdRows(commands, prefix, named) {
+  return commands.map((c) => ({
+    title: c.key,
+    subtitle: `${c.title} · ${c.fields.map((f) => fieldLabel(c, f).toLowerCase()).join(" ")}`,
+    fill: `${prefix}${named ? "cmd=" : ""}${c.key} `,
     copy: "",
   }));
 }
 
-// 値から. tokensの最後は, 打ちかけ(空白で終わっていない)かもしれない
-function fromArgs(tokens, open, mask) {
-  const last = open ? tokens[tokens.length - 1] : "";
-  const before = "mipi " + (open ? tokens.slice(0, -1) : tokens).map((t) => t + " ").join("");
-  const half = open && !last.includes("=");
-  const { v, bad } = parseArgs(half ? tokens.slice(0, -1) : tokens);
-  const rows = [];
-  const m = /^([a-z]+)=(.*)$/i.exec(last);
-  const key = m ? m[1].toLowerCase() : "";
-  // cmd=の打ちかけ
-  if (key === "cmd" && !CMDS.some((c) => c.key === m[2].toLowerCase())) {
-    const r = cmdRows(before, m[2].toLowerCase(), mask);
-    if (r.length) return r;
-  }
-  if (bad) return [{ title: bad, subtitle: "Example: mipi sa=6 addr=1C data=38", copy: "", bad: true }];
-  const has = (k) => (k === "data" ? v.data && v.data.length : v[k] !== undefined);
-  const known = Object.keys(KEYS).filter(has);
-  if (v.cmd === "mw" && !mask) return [{ title: "Masked Write is not set up", subtitle: "Write its 8 command bits as masked_write in [ext.mipi] of config.toml", copy: "", bad: true }];
-  // 作れるもの
-  let cands = v.cmd ? CMDS.filter((c) => c.key === v.cmd) : CMDS.filter((c) => c.key !== "mw" || mask);
-  if (!v.cmd) {
-    cands = cands.filter((c) => {
-      const read = c.need.indexOf("data") < 0;
-      if (has("mask")) return c.key === "mw";
-      if (c.key === "mw") return false;
-      if (has("bytes")) return read;
-      if (has("data")) return has("addr") ? !read && c.key !== "w0" : c.key === "w0";
-      return read;
-    });
-  }
-  const made = [];
-  let why = "";
-  if (!half) {
-    for (const c of cands) {
-      if (!c.need.every(has)) continue;
-      try {
-        made.push({ c, bits: encode(c.key, v, mask) });
-      } catch (e) {
-        if (typeof e !== "string") throw e;
-        if (v.cmd) why = e;
-      }
-    }
-  }
-  if (made.length === 1) rows.push(...breakdown(decode(made[0].bits, mask), made[0].bits));
-  else
-    for (const x of made) {
-      const r = decode(x.bits, mask);
-      rows.push({ title: grouped(r), subtitle: `${x.c.title} · ${describe(r)}`, copy: x.bits, complete: `mipi cmd=${x.c.key} ${tokens.join(" ")} ` });
-    }
-  if (why) rows.push({ title: why, subtitle: titleOf(v.cmd), copy: "", bad: true });
-  // 補完: addr=は, 名前の決まったレジスター
-  if (key === "addr" && open) {
-    for (const a of Object.keys(REG_NAMES).map(Number)) {
-      const h = a.toString(16).toUpperCase();
-      if (h.startsWith(m[2].toUpperCase()) && h !== m[2].toUpperCase()) rows.push({ title: `addr=${h}`, subtitle: REG_NAMES[a], fill: `${before}addr=${h} `, copy: "" });
-    }
-  }
-  // 補完: まだ書いていない名前(必要なものを先に)
-  const names = (prefix, typed) => {
-    const want = v.cmd ? CMDS.find((c) => c.key === v.cmd).need : ["sa", "addr", "data"];
-    const all = [...want, ...Object.keys(KEYS).filter((k) => want.indexOf(k) < 0)];
-    for (const k of all) {
-      if (known.indexOf(k) >= 0 || (k === "mask" && !mask) || !k.startsWith(typed)) continue;
-      if (v.cmd && want.indexOf(k) < 0 && !(k === "bytes" && /^er/.test(v.cmd)) && !(k === "data" && /^e?rl?$/.test(v.cmd))) continue;
-      rows.push({ title: `${k}=`, subtitle: KEYS[k], fill: `${prefix}${k}=`, copy: "" });
-    }
-  };
-  if (half || !open) names(before, last.toLowerCase());
-  // 値を打った直後(空白の前)でほかに出すものがなければ, 次の名前を出す. Tabで空白と名前が入る
-  else if (!rows.length && m && m[2] !== "") names(`${before}${last} `, "");
-  if (!rows.length && m && m[2] === "") rows.push({ title: KEYS[key] || "Type the value", subtitle: "Type the value", copy: "" });
-  if (!rows.length) rows.push({ title: half ? "Use sa= addr= data= (hex), or type bits" : "Type the next value", subtitle: "Example: mipi sa=6 addr=1C data=38", copy: "" });
-  return rows;
+function token(word) {
+  const m = /^([a-z]+)=(.*)$/i.exec(word);
+  return { word, name: m ? m[1].toLowerCase() : "", value: m ? m[2] : word };
 }
 
-const onlyBits = (s) => /^[01_\s]+$/.test(s) && /[01]/.test(s);
-const clean = (s) => s.replace(/[\s_]/g, "");
+function readHex(value) {
+  return /^(?:0x)?[0-9a-f]+$/i.test(value) ? value.replace(/^0x/i, "") : "";
+}
+
+function dataBytes(value) {
+  const parts = value.split(",").filter(Boolean).map(readHex);
+  if (!parts.length || parts.some((part) => !part)) return null;
+  const data = [];
+  for (let part of parts) {
+    if (part.length % 2) part = "0" + part;
+    for (let i = 0; i < part.length; i += 2) data.push(parseInt(part.slice(i, i + 2), 16));
+  }
+  return data;
+}
+
+const optional = (c, field) => c.read && (field === "bc" || field === "data");
+
+// 名前付きの欄も信号の並びに従って読む. データ欄では続けて値を打てる.
+function parseFields(c, args, sa) {
+  const v = { sa };
+  const fields = c.fields;
+  const order = `Order: sa, cmd, ${fields.join(", ")}`;
+  const invalid = (title, subtitle = order) => ({ error: errorRow(title, subtitle) });
+  let next = 0;
+  let last = -1;
+  let pending = false;
+  for (const arg of args) {
+    const at = arg.name ? fields.indexOf(arg.name) : next;
+    if (at < 0) {
+      if (arg.name === "sa" || arg.name === "cmd") return invalid(`${arg.name}= is out of order`);
+      return invalid(`${arg.name}= is not used by ${c.title}`);
+    }
+    if (arg.name && (at < next || at === last)) return invalid(`${arg.name}= is out of order`);
+    if (pending) return invalid(`${fields[last]} is missing`);
+    const skipped = fields.slice(next, at).find((f) => !optional(c, f));
+    if (skipped) return invalid(`${skipped} is missing`);
+    last = at;
+    if (!arg.value) {
+      pending = true;
+      continue;
+    }
+    const field = fields[at];
+    if (field === "data") {
+      const bytes = dataBytes(arg.value);
+      if (!bytes) return invalid(`${arg.word}: hex only`, c.title);
+      v.data = (v.data || []).concat(bytes);
+      next = at;
+      continue;
+    }
+    const digits = readHex(arg.value);
+    if (!digits) return invalid(`${arg.word}: hex only`, c.title);
+    const n = parseInt(digits, 16);
+    if (field === "bc" && n > c.bc) {
+      const sub = `BC is the byte count − 1 (1 to ${c.bc + 1} bytes)`;
+      const note = c.read ? ". To leave it out, type addr= before the address" : "";
+      return invalid(`BC is 0 to ${upperHex(c.bc)}`, sub + note);
+    }
+    if (field === "addr" && n > parseInt(c.addr, 16)) return invalid(`addr is up to ${c.addr}`, c.title);
+    if (field === "mask" && n > 0xff) return invalid("mask is up to FF", c.title);
+    v[field] = n;
+    next = at + 1;
+  }
+
+  const n = v.data ? v.data.length : 0;
+  if (c.key === "w0" && n && (n > 1 || v.data[0] > 0x7f)) return invalid("data is 7 bits (up to 7F)", c.title);
+  if (c.bc === undefined && n > 1) return invalid("1 byte only", c.title);
+  if (n > c.bc + 1) return invalid(`1 to ${c.bc + 1} bytes`, c.title);
+  if (n && v.bc !== undefined && n !== v.bc + 1) {
+    return invalid(
+      `BC ${upperHex(v.bc)} is ${count(v.bc + 1, "byte")}, but data is ${count(n, "byte")}`,
+      `BC is the byte count − 1. For ${count(n, "byte")}, type ${upperHex(n - 1)}`,
+    );
+  }
+  if (c.read && c.bc !== undefined && v.bc === undefined) v.bc = (n || 1) - 1;
+  return { v, next, last, pending };
+}
+
+function commandGuide(c, parsed, input, open, commandOnly = false) {
+  const { next, last, pending } = parsed;
+  const now = pending || (open && last >= 0 && !commandOnly) ? last : next;
+  const tab = pending ? "" : c.fields[next];
+  const complete = tab ? input + (open ? " " : "") + tab + "=" : undefined;
+  const guide = [
+    { text: c.key, state: "" },
+    { text: "SA", state: "done" },
+    ...c.fields.map((f, i) => ({ text: fieldLabel(c, f), state: i < now ? "done" : i === now ? "now" : "" })),
+  ];
+  return guideRow(guide, fieldHelp(c, c.fields[now]), complete, tab);
+}
+
+function fromArgs(q, raw, mask) {
+  const input = "mipi " + raw;
+  const open = !/\s$/.test(raw);
+  const [sa, cmd, ...args] = q.split(/\s+/).map(token);
+  const digits = readHex(sa.value);
+  if ((sa.name && sa.name !== "sa") || (!sa.name && !digits)) return [errorRow("Type the SA first", EXAMPLE)];
+  if (digits.length > 1) return [errorRow("sa is 0 to F", EXAMPLE)];
+  if (!digits) {
+    if (sa.value) return [errorRow(`${sa.word}: hex only`, EXAMPLE)];
+    if (cmd) return [errorRow("sa is missing", "Order: sa, cmd")];
+    return [saGuide(input, true, false)];
+  }
+
+  const commands = availableCommands(mask);
+  if (!cmd) return open ? [saGuide(input, !!sa.name, true)] : cmdRows(commands, input, false);
+
+  const typed = cmd.value.toLowerCase();
+  if (open && (!cmd.name || cmd.name === "cmd") && !args.length) {
+    const matches = commands.filter((candidate) => candidate.key.startsWith(typed));
+    if (matches.length) {
+      const prefix = input.trimEnd().slice(0, -cmd.word.length);
+      return cmdRows(matches, prefix, !!cmd.name);
+    }
+  }
+  const c = CMDS.find((c) => c.key === typed);
+  if (cmd.name === "sa") return [errorRow("sa= is out of order", "Order: sa, cmd")];
+  if (!c || (cmd.name && cmd.name !== "cmd")) {
+    if (!args.length && (!cmd.name || cmd.name === "cmd") && (open || !typed)) {
+      const matches = commands.filter((c) => c.key.startsWith(typed));
+      if (matches.length) {
+        const prefix = input.trimEnd().slice(0, -cmd.word.length);
+        return cmdRows(matches, prefix, !!cmd.name);
+      }
+    }
+    return [errorRow(`${cmd.word}: unknown command`, `Commands: ${commands.map((c) => c.key).join(" ")}`)];
+  }
+  if (c.key === "mw" && !mask) {
+    return [errorRow("Masked Write is not set up", "Write its 8 command bits as masked_write in [ext.mipi] of config.toml")];
+  }
+
+  const parsed = parseFields(c, args, parseInt(digits, 16));
+  if (parsed.error) return [parsed.error];
+  const missing = c.fields.some((f) => !optional(c, f) && parsed.v[f] === undefined);
+  if (missing) return [commandGuide(c, parsed, input, open)];
+
+  const bits = encode(c, parsed.v, mask);
+  const r = decode(bits, mask);
+  const guide = r.commandOnly ? commandGuide(c, parsed, input, open, true) : null;
+  const rows = bandRows(r, {
+    copy: bits,
+    copies: bitCopies(r, bits),
+    hint: `Copy ${lengthText(r.length)}`,
+    complete: guide ? guide.complete : undefined,
+  });
+  if (guide) rows.push(guide);
+  return rows;
+}
 
 function readTable(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
@@ -357,7 +490,7 @@ function readTable(text) {
   return { ci, rows, cols };
 }
 
-// 表の1列. 最後のBのクロックは書かないことがあるので, 最後の1ビットだけはなくてもよい
+// 表の1列. 最後のBのクロックは書かないことがあるので, 最後の1ビットだけはなくてもよい.
 function readColumn(t, col, mask) {
   const clk = t.rows.map((r) => r[t.ci]);
   const d = t.rows.map((r) => r[col.i]);
@@ -370,31 +503,54 @@ function readColumn(t, col, mask) {
     }
   }
   if (ssc < 0) return { text: "SSC not found (data falls from 1 to 0 while SCLK stays 0)" };
-  let bits = "";
+  let bits = SSC;
   for (let j = ssc; j < d.length; j++) if (clk[j] === "1") bits += d[j] === "1" ? "1" : "0";
   let r = decode(bits, mask);
-  if (r.total && bits.length === r.total - 1) r = decode((bits += "0"), mask);
-  else if (r.total && bits.length > r.total && /^0*$/.test(bits.slice(r.total))) r = decode((bits = bits.slice(0, r.total)), mask);
-  if (r.errors.length) return { text: r.errors[0].title + " · " + r.errors[0].sub };
-  return { text: `${r.mode} · ${describe(r)} · ${parityOk(r) ? "parity OK" : "parity NG"}`, copy: bits };
+  const end = r.total + 2;
+  if (r.total && bits.length === end - 1) r = decode((bits += "0"), mask);
+  else if (r.total && bits.length > end && /^0*$/.test(bits.slice(end))) r = decode((bits = bits.slice(0, end)), mask);
+  if (r.next) {
+    return { text: `${13 - r.length} more bits for the command frame · The command frame is 13 bits (SA 4, command 8, parity 1). ${r.length} typed` };
+  }
+  if (r.errors.length) {
+    const error = r.errors[0];
+    const sub = error.length ? `${r.cmd.title} is ${r.total} bits. ${r.length} typed` : error.sub;
+    return { text: error.title + " · " + sub };
+  }
+  const title = describe(r);
+  return {
+    text: `${title} · ${parityErrors(r).length ? "parity NG" : "parity OK"}`,
+    copy: bits,
+    copies: [copyItem(`Copy bits  ${bits}`, bits), copyItem(`Copy  ${title}`, title)],
+  };
 }
 
 export function search(query, ctx) {
   const mask = maskCmd(ctx);
+  const raw = ctx.raw === undefined ? query : ctx.raw;
   const q = query.trim();
-  if (q === "") {
+  if (!q) {
     const clip = ctx.clipboard || "";
-    if (onlyBits(clip) && clean(clip).length >= 13 && clean(clip).length <= 400) return breakdown(decode(clean(clip), mask), clean(clip), "From the clipboard");
+    if (onlyBits(clip)) {
+      const bits = clean(clip);
+      if (bits.length >= 15 && bits.length <= 400) return breakdown(bits, mask, "From the clipboard");
+    }
     const t = readTable(clip);
     if (t) {
       if (!t.cols.length) return [{ title: "No data column (only 0 and 1) in the table", subtitle: "", copy: "" }];
       return t.cols.map((c) => {
         const r = readColumn(t, c, mask);
-        return { title: c.name, subtitle: r.text, copy: r.copy || r.text };
+        return { title: c.name, subtitle: r.text, copy: r.copy || r.text, copies: r.copies };
       });
     }
-    return cmdRows("mipi ", "", mask);
+    return [saGuide("mipi ", false, false)];
   }
-  if (onlyBits(q)) return breakdown(decode(clean(q), mask), clean(q));
-  return fromArgs(q.split(/\s+/), !/\s$/.test(ctx.raw === undefined ? query : ctx.raw), mask);
+  if (q === "0" || q === "1") {
+    return [...cmdRows(availableCommands(mask), `mipi ${q} `, false), ...bandRows(decode(q, mask))];
+  }
+  if (onlyBits(q)) {
+    const bits = clean(q);
+    if (bits.length >= 2) return breakdown(bits, mask);
+  }
+  return fromArgs(q, raw, mask);
 }

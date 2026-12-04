@@ -32,8 +32,8 @@ fn 見本の拡張を読んで行が返る() {
     assert_eq!(l[0].keyword, "mipi");
     assert_eq!(l[0].title, "MIPI RFFE");
     assert!(l[0].clipboard);
-    let rows = run(&h, "mipi", "sa=6 addr=1C data=38 cmd=w", None);
-    assert_eq!(rows[0].copy, "01100101110010011100000");
+    let rows = run(&h, "mipi", "6 w 1C 38", None);
+    assert_eq!(rows[0].copy, "1001100101110010011100000");
 }
 
 /// 帯の箱を`名前:ビット`で並べる
@@ -45,120 +45,309 @@ fn titles(rows: &[ExtRow]) -> Vec<&str> {
     rows.iter().filter(|r| r.band.is_empty()).map(|r| r.title.as_str()).collect()
 }
 
+fn copies(row: &ExtRow) -> Vec<(&str, &str)> {
+    row.copies.iter().map(|c| (c.label.as_str(), c.text.as_str())).collect()
+}
+
 #[test]
 fn mipiのビット列を分ける() {
     let h = mipi_host();
-    let r = run(&h, "mipi", "0110 0101_1100 1001110 0000", None);
-    assert_eq!(band(&r), "SSC: | SA:0110 CMD:010 ADDR:11100 P:1 | DATA:00111000 P:0 | B:0");
-    assert_eq!(titles(&r), vec!["Register Write", "Command frame   SA 0x6 · Register Write · 0x1C PM_TRIG", "Data frame   0x38"]);
-    assert_eq!(r[1].subtitle, "SA 0x6 · 0x1C PM_TRIG ← 0x38 · Active, mask 111, trig 000 · 23 bits");
-    assert_eq!(r[2].subtitle, "0110 010 11100 1 · parity OK");
-    assert!(r.iter().all(|x| !x.bad));
-    // 厳密: 最後のBがない, 余る, Bが1
-    let r = run(&h, "mipi", "0110010111001001110000", None);
-    assert_eq!(r[2].title, "1 more bit (the last B)");
-    assert!(r[2].bad);
-    let r = run(&h, "mipi", "011001011100100111000000", None);
-    assert_eq!(r[2].title, "1 extra bit");
-    let r = run(&h, "mipi", "01100101110010011100001", None);
-    assert_eq!(r[2].title, "B must be 0");
-    // パリティが違う: 正しい値も出す
-    let r = run(&h, "mipi", "01100101110010011100010", None);
-    assert!(r[3].bad && r[3].subtitle.contains("parity NG · P should be 0"), "{r:?}");
-    assert!(r[0].band.iter().any(|g| g.bad));
-    let r = run(&h, "mipi", "01100101110000011100000", None);
-    assert!(r[2].bad && r[2].subtitle.contains("P should be 1"), "{r:?}");
-    // コマンドフレームに足りない
-    let r = run(&h, "mipi", "0110010", None);
-    assert_eq!(r[0].title, "6 more bits for the command frame");
-    // 分からないコマンド
-    let r = run(&h, "mipi", "01100001000000000000", None);
-    assert!(titles(&r).contains(&"Unknown command"));
+    let r = run(&h, "mipi", "10 0110 010 11100 1 00111000 0 0", None);
+    let summary = "Register Write · SA 0x6 · Addr 0x1C · Data 0x38";
+    let bits = "1001100101110010011100000";
+    assert_eq!(band(&r), "SSC:10 | SA:0110 CMD:010 ADDR:11100 P:1 | DATA:00111000 P:0 | B:0");
+    assert_eq!(titles(&r), vec![summary]);
+    assert_eq!(r[1].subtitle, "SSC + 23 bits · parity OK");
+    assert_eq!(
+        r[0].band.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>(),
+        ["ssc", "sa", "cmd", "addr", "p", "data", "p", "b"],
+    );
+    for row in &r {
+        assert_eq!(row.copy, summary);
+        assert!(row.hint.is_none());
+        assert!(!row.bad);
+        assert_eq!(copies(row), vec![
+            ("Copy  Register Write · SA 0x6 · Addr 0x1C · Data 0x38", summary),
+            ("Copy bits  1001100101110010011100000", bits),
+            ("Copy command frame", "0110010111001"),
+            ("Copy address  0x1C", "0x1C"),
+            ("Copy data  0x38", "0x38"),
+        ]);
+    }
+    assert!(!format!("{r:?}").contains("PM_TRIG"));
+}
+
+#[test]
+fn mipiの長さとパリティの誤り() {
+    let h = mipi_host();
+    let cases = [
+        ("100110010111001001110000", "1 more bit (the last B)", "Register Write is SSC + 23 bits. SSC + 22 typed"),
+        ("10011001011100100111000000", "1 extra bit", "Register Write is SSC + 23 bits. SSC + 24 typed"),
+        ("1001100101110010011100001", "B must be 0", "The bus park cycle is 0"),
+        ("10011001011100100111000", "2 more bits", "Register Write is SSC + 23 bits. SSC + 21 typed"),
+    ];
+    for (bits, title, sub) in cases {
+        let r = run(&h, "mipi", bits, None);
+        assert_eq!(r.len(), 3);
+        assert_eq!((&*r[2].title, &*r[2].subtitle), (title, sub));
+        assert!(r[2].bad && r[2].copy.is_empty());
+    }
+    let r = run(&h, "mipi", "10011001011100100111000", None);
+    assert!(band(&r).ends_with("| DATA:00111000"));
+
+    let r = run(&h, "mipi", "1001100101110010011100010", None);
+    assert_eq!(r[1].subtitle, "SSC + 23 bits · parity NG · Data frame: P should be 0");
+    assert_eq!(r[0].band.iter().filter(|s| s.bad).map(|s| s.label.as_str()).collect::<Vec<_>>(), ["DATA", "P"]);
+    let r = run(&h, "mipi", "1001100101110000011100010", None);
+    assert_eq!(r[1].subtitle, "SSC + 23 bits · parity NG · Command frame: P should be 1 · Data frame: P should be 0");
+
+    let r = run(&h, "mipi", "0110 0101 1100 1001 1100 000", None);
+    assert_eq!((&*r[0].band[0].label, &*r[0].band[0].bits), ("SSC", "01"));
+    assert!(r[0].band[0].bad);
+    let error = r.iter().find(|row| row.bad).unwrap();
+    assert_eq!((&*error.title, &*error.subtitle), ("The SSC must be 10", "Type the bits from the SSC 10"));
+
+    let r = run(&h, "mipi", "010110010111001001110000", None);
+    assert_eq!(titles(&r)[1..], ["The SSC must be 10", "1 more bit (the last B)"]);
+    assert_eq!(r[3].subtitle, "Register Write is SSC + 23 bits. SSC + 22 typed · Type the bits from the SSC 10");
+    assert!(copies(&r[1])[1].1.starts_with("10"));
+}
+
+#[test]
+fn mipiの複数のパリティ誤りはフレーム名で分かる() {
+    let h = mipi_host();
+    let mut bits = run(&h, "mipi", "6 ewl 1 0040 12 34", None)[0].copy.clone().into_bytes();
+    // SSCとコマンドのあと, アドレス2つとデータ2つのPを反転する.
+    for frame in bits[15..].chunks_exact_mut(9) {
+        frame[8] = if frame[8] == b'0' { b'1' } else { b'0' };
+    }
+    let r = run(&h, "mipi", std::str::from_utf8(&bits).unwrap(), None);
+    assert_eq!(
+        r[1].subtitle,
+        "SSC + 50 bits · parity NG · Address frame 1: P should be 1 · Address frame 2: P should be 0 · Data frame 1: P should be 1 · Data frame 2: P should be 0",
+    );
+    assert_eq!(copies(&r[1])[3], ("Copy address  0x0040", "0x0040"));
+}
+
+#[test]
+fn mipiのコマンドフレームの途中と未知のコマンド() {
+    let h = mipi_host();
+    let r = run(&h, "mipi", "10", None);
+    assert_eq!(band(&r), "SSC:10");
+    assert_eq!(titles(&r), vec!["Next: SA"]);
+    let r = run(&h, "mipi", "10 0110 0", None);
+    assert_eq!(band(&r), "SSC:10 | SA:0110 CMD:0");
+    assert_eq!(r[1].title, "Next: command");
+    assert_eq!(r[1].subtitle, "8 more bits for the command frame (SA 4, command 8, parity 1)");
+    assert!(!r[1].bad);
+    let r = run(&h, "mipi", "10 0110 01011100", None);
+    assert_eq!(r[1].title, "Next: P");
+    assert_eq!(r[1].subtitle, "1 more bit for the command frame (SA 4, command 8, parity 1)");
+
+    let r = run(&h, "mipi", "10 0110 00010000 0 000", None);
+    assert_eq!(band(&r), "SSC:10 | SA:0110 CMD:00010000 P:0");
+    assert_eq!(titles(&r), vec!["Unknown command"]);
+    assert_eq!(r[1].subtitle, "Command bits 00010000");
+    assert!(r[1].bad);
 }
 
 #[test]
 fn mipiの値からビット列() {
     let h = mipi_host();
+    let bits = "1001100101110010011100000";
+    for q in ["6 w 1C 38", "sa=6 w addr=1C 38", "6 cmd=w 1C data=0x38"] {
+        let r = run(&h, "mipi", q, None);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].copy, bits);
+        assert_eq!(r[0].hint.as_deref(), Some("Copy SSC + 23 bits"));
+        assert_eq!(copies(&r[0]), vec![
+            ("Copy bits  1001100101110010011100000", bits),
+            ("Copy command frame", "0110010111001"),
+            ("Copy address  0x1C", "0x1C"),
+            ("Copy data  0x38", "0x38"),
+        ]);
+    }
     let cases = [
-        ("cmd=w0 sa=6 data=38", "SSC: | SA:0110 CMD:1 DATA:0111000 P:1 | B:0", "Register 0 Write"),
-        ("cmd=w sa=6 addr=1C data=38", "SSC: | SA:0110 CMD:010 ADDR:11100 P:1 | DATA:00111000 P:0 | B:0", "Register Write"),
-        // 読みはデータの前にもBが付く
-        ("cmd=r sa=6 addr=1C data=38", "SSC: | SA:0110 CMD:011 ADDR:11100 P:0 | B:0 | DATA:00111000 P:0 | B:0", "Register Read"),
-        ("cmd=r sa=6 addr=1C", "SSC: | SA:0110 CMD:011 ADDR:11100 P:0 | B:0", "Register Read"),
-        ("cmd=ew sa=6 addr=40 data=12,34", "SSC: | SA:0110 CMD:0000 BC:0001 P:0 | ADDRESS:01000000 P:0 | DATA:00010010 P:1 | DATA:00110100 P:0 | B:0", "Extended Register Write"),
-        ("cmd=er sa=6 addr=40 bytes=2", "SSC: | SA:0110 CMD:0010 BC:0001 P:1 | ADDRESS:01000000 P:0 | B:0", "Extended Register Read"),
-        ("cmd=er sa=6 addr=40 data=1234", "SSC: | SA:0110 CMD:0010 BC:0001 P:1 | ADDRESS:01000000 P:0 | B:0 | DATA:00010010 P:1 | DATA:00110100 P:0 | B:0", "Extended Register Read"),
-        ("cmd=ewl sa=6 addr=1234 data=AB", "SSC: | SA:0110 CMD:00110 BC:000 P:1 | ADDRESS:00010010 P:1 | ADDRESS:00110100 P:0 | DATA:10101011 P:0 | B:0", "Extended Register Write Long"),
-        ("cmd=erl sa=6 addr=1234 bytes=2", "SSC: | SA:0110 CMD:00111 BC:001 P:1 | ADDRESS:00010010 P:1 | ADDRESS:00110100 P:0 | B:0", "Extended Register Read Long"),
+        ("6 w0 38", "Register 0 Write · SA 0x6 · Data 0x38"),
+        ("6 w 1C 38", "Register Write · SA 0x6 · Addr 0x1C · Data 0x38"),
+        ("6 r 1C 38", "Register Read · SA 0x6 · Addr 0x1C · Read data 0x38"),
+        ("6 ew 1 40 data=12,34", "Extended Register Write · SA 0x6 · Addr 0x40 · Data 0x12 0x34"),
+        ("6 er 3 1C FFFFFFFF", "Extended Register Read · SA 0x6 · Addr 0x1C · Read data 0xFF 0xFF 0xFF 0xFF"),
+        ("6 ewl bc=1 0040 data=0xA b", "Extended Register Write Long · SA 0x6 · Addr 0x0040 · Data 0x0A 0x0B"),
+        ("6 erl 1 0040 AB CD", "Extended Register Read Long · SA 0x6 · Addr 0x0040 · Read data 0xAB 0xCD"),
     ];
-    for (q, want, mode) in cases {
+    for (q, title) in cases {
         let r = run(&h, "mipi", q, None);
-        assert_eq!(band(&r), want, "{q}");
-        assert!(r.iter().all(|x| !x.bad), "{q}: {r:?}");
-        // 作ったビット列を読み解くと同じ分解になる
+        assert!(r.iter().all(|row| !row.bad && !row.band.is_empty()), "{q}: {r:?}");
+        assert!(r[0].copy.starts_with("10"));
         let back = run(&h, "mipi", &r[0].copy, None);
-        assert_eq!(band(&back), want, "{q}");
-        assert_eq!(titles(&back)[0], mode, "{q}");
-        // 順番は自由. 0xと小文字もよい
-        let rev: Vec<&str> = q.split(' ').rev().collect();
-        assert_eq!(run(&h, "mipi", &rev.join(" ").to_lowercase(), None)[0].copy, r[0].copy, "{q}");
+        assert_eq!(band(&r), band(&back), "{q}");
+        assert_eq!(titles(&back), vec![title], "{q}");
+        assert!(back.last().unwrap().subtitle.ends_with(" · parity OK"), "{q}");
     }
-    // 種類を書かなければ, 使えるものを全部. Tabで種類を決められる
-    let r = run(&h, "mipi", "sa=6 addr=1C data=0x38", None);
-    assert_eq!(r.len(), 3);
-    assert!(r[0].subtitle.starts_with("Register Write") && r[1].subtitle.starts_with("Extended Register Write ·") && r[2].subtitle.starts_with("Extended Register Write Long"));
-    assert_eq!(r[0].complete.as_deref(), Some("mipi cmd=w sa=6 addr=1C data=0x38 "));
-    assert_eq!(r[0].copy, "01100101110010011100000");
-    // 範囲の外, 書き間違い
-    for (q, e) in [("cmd=w sa=6 addr=40 data=12", "addr is up to 1F"), ("sa=16 addr=1", "sa is 0 to F"), ("sa=6 addr=XY", "addr=XY: hex only"), ("foo=1", "foo=1: use sa= addr= data= (hex)"), ("cmd=w0 sa=6 data=80", "data is 7 bits (up to 7F)"), ("cmd=w sa=6 addr=1 data=1234", "1 byte only")] {
-        let r = run(&h, "mipi", q, None);
-        assert!(r.iter().any(|x| x.title == e && x.bad), "{q}: {r:?}");
-    }
-    // データが多いときは帯を分ける
-    let r = run(&h, "mipi", "cmd=ew sa=6 addr=40 data=000102030405060708090A0B0C0D0E0F", None);
-    assert_eq!(r.iter().filter(|x| !x.band.is_empty()).count(), 4);
-    assert_eq!(r.iter().filter(|x| x.title.starts_with("Data frame")).count(), 16);
+
+    let r = run(&h, "mipi", "6 er 3 1C FFFFFFFF", None);
+    assert_eq!(r[0].copy, "10011000100011000011100001111111111111111111111111111111111110");
+    assert_eq!(r[0].hint.as_deref(), Some("Copy SSC + 60 bits"));
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].band.iter().find(|s| s.label == "BC").unwrap().kind, "bc");
+    assert_eq!(r[1].band[0].kind, "data");
+    assert!(r[1].band[0].gap);
+    assert_eq!(r[1].copy, r[0].copy);
+
+    let r = run(&h, "mipi", "6 ew F 40 000102030405060708090A0B0C0D0E0F", None);
+    assert_eq!(r.len(), 4);
+    assert_eq!(r.iter().map(|row| row.band.iter().filter(|s| s.kind == "data").count()).collect::<Vec<_>>(), [3, 6, 6, 1]);
 }
 
 #[test]
-fn mipiの補完() {
+fn mipiの読みはデータとbcを省ける() {
+    let h = mipi_host();
+    let r = run(&h, "mipi", "6 er 3 1C", None);
+    assert_eq!(r[0].copy, "1001100010001100001110000");
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[1].guide[4].text, "DATA…");
+    assert_eq!(r[1].guide[4].state, "now");
+    assert_eq!(r[0].complete.as_deref(), Some("mipi 6 er 3 1C data="));
+    assert_eq!(r[0].complete, r[1].complete);
+    let backed = run(&h, "mipi", &r[0].copy, None);
+    assert_eq!(titles(&backed), vec!["Extended Register Read · SA 0x6 · Addr 0x1C · 4 bytes"]);
+    assert_eq!(backed[1].subtitle, "SSC + 23 bits (command only) · parity OK");
+
+    let r = run(&h, "mipi", "6 er 3 1C ", None);
+    assert_eq!(r[1].guide[4].text, "DATA…");
+    assert_eq!(r[1].guide[4].state, "now");
+    assert_eq!(r[1].subtitle, "DATA · Read data (hex, optional) · Tab: data=");
+    assert_eq!(r[0].complete, r[1].complete);
+
+    for (q, expected) in [
+        ("6 er addr=1C FFFF", "6 er 1 1C FFFF"),
+        ("6 er addr=1C", "6 er 0 1C"),
+        ("6 erl addr=0040", "6 erl 0 0040"),
+    ] {
+        let r = run(&h, "mipi", q, None);
+        assert!(!r[0].copy.is_empty(), "{q}: {r:?}");
+        assert_eq!(r[0].copy, run(&h, "mipi", expected, None)[0].copy, "{q}");
+    }
+    let r = run(&h, "mipi", "6 r 1C", None);
+    let backed = run(&h, "mipi", &r[0].copy, None);
+    assert_eq!(titles(&backed), vec!["Register Read · SA 0x6 · Addr 0x1C · 1 byte"]);
+}
+
+#[test]
+fn mipiの値の誤り() {
+    let h = mipi_host();
+    let cases = [
+        ("6 er addr=1C bc=3", "bc= is out of order", "Order: sa, cmd, bc, addr, data"),
+        ("6 w bc=0 1C 38", "bc= is not used by Register Write", "Order: sa, cmd, addr, data"),
+        ("6 w data=38", "addr is missing", "Order: sa, cmd, addr, data"),
+        ("6 ew addr=40 1234", "bc is missing", "Order: sa, cmd, bc, addr, data"),
+        ("6 ew 1 40 12 data=34", "data= is out of order", "Order: sa, cmd, bc, addr, data"),
+        ("er 6 3 1C", "Type the SA first", "Example: mipi 6 er 3 1C FFFFFFFF"),
+        ("sa=06 w 1C 38", "sa is 0 to F", "Example: mipi 6 er 3 1C FFFFFFFF"),
+        ("6 er 4 1C FFFFFFFF", "BC 4 is 5 bytes, but data is 4 bytes", "BC is the byte count − 1. For 4 bytes, type 3"),
+        ("6 ew 1 40 FF", "BC 1 is 2 bytes, but data is 1 byte", "BC is the byte count − 1. For 1 byte, type 0"),
+        ("6 erl 8 0040", "BC is 0 to 7", "BC is the byte count − 1 (1 to 8 bytes). To leave it out, type addr= before the address"),
+        ("6 ewl 7 0040 010203040506070809", "1 to 8 bytes", "Extended Register Write Long"),
+        ("6 ew 10 40 12", "BC is 0 to F", "BC is the byte count − 1 (1 to 16 bytes)"),
+        ("6 w 40 12", "addr is up to 1F", "Register Write"),
+        ("6 w addr=XY", "addr=XY: hex only", "Register Write"),
+        ("6 w0 80", "data is 7 bits (up to 7F)", "Register 0 Write"),
+        ("6 w 1 1234", "1 byte only", "Register Write"),
+        ("6 cmd=xx", "cmd=xx: unknown command", "Commands: w0 w r ew er ewl erl"),
+    ];
+    for (q, title, subtitle) in cases {
+        let r = run(&h, "mipi", q, None);
+        assert_eq!(r.len(), 1, "{q}: {r:?}");
+        assert_eq!((&*r[0].title, &*r[0].subtitle), (title, subtitle), "{q}");
+        assert!(r[0].bad && r[0].copy.is_empty());
+    }
+}
+
+#[test]
+fn mipiの入力案内と種類の一覧() {
     let h = mipi_host();
     let fills = |q: &str| run(&h, "mipi", q, None).into_iter().filter_map(|r| r.fill).collect::<Vec<_>>();
-    // 何もなければコマンドの一覧. Masked Writeは設定がなければ出さない
-    let f = fills("");
-    assert_eq!(f.len(), 7);
-    assert_eq!(f[1], "mipi cmd=w ");
-    assert_eq!(fills("cmd=e"), vec!["mipi cmd=ew ", "mipi cmd=er ", "mipi cmd=ewl ", "mipi cmd=erl "]);
-    assert_eq!(fills("cmd=w "), vec!["mipi cmd=w sa=", "mipi cmd=w addr=", "mipi cmd=w data="]);
-    assert_eq!(fills("cmd=w sa=6 "), vec!["mipi cmd=w sa=6 addr=", "mipi cmd=w sa=6 data="]);
-    assert_eq!(fills("cmd=w sa=6 a"), vec!["mipi cmd=w sa=6 addr="]);
-    // 値を打った直後でも, Tabで次の名前へ進める
-    assert_eq!(fills("cmd=w sa=6"), vec!["mipi cmd=w sa=6 addr=", "mipi cmd=w sa=6 data="]);
-    assert_eq!(fills("cmd=w sa=6 addr=1C data=3"), Vec::<String>::new());
-    assert_eq!(fills("cmd=w sa=6 addr=1"), vec!["mipi cmd=w sa=6 addr=1C ", "mipi cmd=w sa=6 addr=1D ", "mipi cmd=w sa=6 addr=1E ", "mipi cmd=w sa=6 addr=1F "]);
-    assert!(fills("cmd=er sa=6 addr=40 ").contains(&"mipi cmd=er sa=6 addr=40 bytes=".to_string()));
-    assert!(fills("s").contains(&"mipi sa=".to_string()));
-    // 補完だけで最後まで行ける
-    let r = run(&h, "mipi", "cmd=w sa=6 addr=1C data=38 ", None);
-    assert_eq!(r[0].copy, "01100101110010011100000");
-    // クリップボードのビット列
-    let r = run(&h, "mipi", "", Some("0110 0101 1100 1001 1100 000\r\n"));
-    assert!(r[1].subtitle.starts_with("From the clipboard · SA 0x6"), "{r:?}");
+    assert_eq!(fills("6 "), vec!["mipi 6 w0 ", "mipi 6 w ", "mipi 6 r ", "mipi 6 ew ", "mipi 6 er ", "mipi 6 ewl ", "mipi 6 erl "]);
+    assert_eq!(fills("6 e"), vec!["mipi 6 ew ", "mipi 6 er ", "mipi 6 ewl ", "mipi 6 erl "]);
+    for (q, expected) in [("6 er", vec!["er", "erl"]), ("6 w", vec!["w0", "w"]), ("6 ew", vec!["ew", "ewl"]), ("6 cmd=er", vec!["er", "erl"])] {
+        let r = run(&h, "mipi", q, None);
+        assert_eq!(r.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(), expected, "{q}");
+    }
+    let r = run(&h, "mipi", "sa=0x6  cmd=e", None);
+    assert_eq!(r[1].title, "er");
+    assert_eq!(r[1].fill.as_deref(), Some("mipi sa=0x6  cmd=er "));
+    assert_eq!(r[1].subtitle, "Extended Register Read · [bc] addr data…");
+    assert_eq!(fills("sa=6 ")[0], "mipi sa=6 w0 ");
+
+    for (q, bit) in [("1", "1"), ("1 ", "1"), ("0", "0")] {
+        let r = run(&h, "mipi", q, None);
+        assert_eq!(r.len(), 8);
+        assert_eq!(r[0].fill.as_deref(), Some(format!("mipi {bit} w0 ").as_str()));
+        assert_eq!(band(&r), format!("SSC:{bit}"));
+        assert_eq!(r[7].band[0].bad, bit == "0");
+    }
+
+    let r = run(&h, "mipi", "", None);
+    assert_eq!(r[0].title, "SA CMD …");
+    assert_eq!(r[0].subtitle, "SA · Slave address (hex, 0 to F). Or type bits from the SSC 10 · Tab: sa=");
+    assert_eq!(r[0].complete.as_deref(), Some("mipi sa="));
+    let r = run(&h, "mipi", "6", None);
+    assert_eq!(r[0].title, "SA CMD …");
+    assert_eq!(r[0].guide[0].state, "now");
+    assert_eq!(r[0].complete.as_deref(), Some("mipi 6 cmd="));
+    assert!(r[0].subtitle.ends_with(" · Tab: cmd="));
+
+    let r = run(&h, "mipi", "6 er ", None);
+    assert_eq!(r[0].title, "er SA [BC] ADDR DATA…");
+    assert_eq!(r[0].guide.iter().map(|s| s.state.as_str()).collect::<Vec<_>>(), ["", "done", "now", "", ""]);
+    assert_eq!(r[0].subtitle, "BC · Byte count − 1 (hex, 0 to F) · Tab: bc=");
+    assert_eq!(r[0].complete.as_deref(), Some("mipi 6 er bc="));
+    let r = run(&h, "mipi", "6 er 3", None);
+    assert_eq!((&*r[0].guide[2].text, &*r[0].guide[2].state), ("[BC]", "now"));
+    assert_eq!(r[0].complete.as_deref(), Some("mipi 6 er 3 addr="));
+    let r = run(&h, "mipi", "6 er bc=", None);
+    assert_eq!(r[0].guide[2].state, "now");
+    assert!(r[0].complete.is_none());
+    assert_eq!(r[0].subtitle, "BC · Byte count − 1 (hex, 0 to F)");
+    let r = run(&h, "mipi", "6 ew 1 40", None);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].title, "ew SA BC ADDR DATA…");
+    assert!(!r[0].bad && r[0].copy.is_empty());
+    assert_eq!(r[0].guide[3].state, "now");
+    assert_eq!(r[0].subtitle, "ADDR · Register address (hex, 00 to FF) · Tab: data=");
+}
+
+#[test]
+fn mipiのクリップボードのビット列() {
+    let h = mipi_host();
+    let r = run(&h, "mipi", "", Some("10 0110_0101 1100\r\n1001 1100 000"));
+    assert_eq!(r[0].band[0].bits, "10");
+    assert_eq!(r[1].subtitle, "From the clipboard · SSC + 23 bits · parity OK");
+    assert_eq!(copies(&r[1])[1].1, "1001100101110010011100000");
+    let r = run(&h, "mipi", "", Some("01 0110 0101 1100 1001 1100 000"));
+    assert_eq!(r[2].title, "The SSC must be 10");
+    assert!(r[2].bad);
+    let r = run(&h, "mipi", "", Some("10011001011100"));
+    assert_eq!(r[0].title, "SA CMD …");
 }
 
 #[test]
 fn mipiの設定のコマンド() {
     let h = mipi_host();
-    // 値は例(本当の値は公開されていないので持たない)
-    let mut o = Options::new();
-    o.entry("mipi".into()).or_default().insert("masked_write".into(), "0001 0101".into());
-    assert!(run(&h, "mipi", "cmd=mw sa=6 addr=40 mask=F0 data=05", None)[0].bad);
-    h.set_options(o);
-    let r = run(&h, "mipi", "cmd=mw sa=6 addr=40 mask=F0 data=05", None);
-    assert_eq!(band(&r), "SSC: | SA:0110 CMD:00010101 P:0 | ADDRESS:01000000 P:0 | MASK:11110000 P:1 | DATA:00000101 P:1 | B:0");
+    let r = run(&h, "mipi", "6 mw 40 F0 05", None);
+    assert_eq!(r[0].title, "Masked Write is not set up");
+    assert!(r[0].bad);
+    let mut options = Options::new();
+    options.entry("mipi".into()).or_default().insert("masked_write".into(), "0001 0101".into());
+    h.set_options(options);
+    assert_eq!(run(&h, "mipi", "6 ", None)[7].fill.as_deref(), Some("mipi 6 mw "));
+    let r = run(&h, "mipi", "6 mw 40 F0 05", None);
+    assert_eq!(band(&r), "SSC:10 | SA:0110 CMD:00010101 P:0 | ADDRESS:01000000 P:0 | MASK:11110000 P:1 | DATA:00000101 P:1 | B:0");
+    assert_eq!(copies(&r[0])[3], ("Copy mask  0xF0", "0xF0"));
     let back = run(&h, "mipi", &r[0].copy, None);
-    assert_eq!(titles(&back)[0], "Masked Write");
-    assert!(back.iter().any(|x| x.title == "Mask frame   0xF0"));
+    assert_eq!(titles(&back), vec!["Masked Write · SA 0x6 · Addr 0x40 · Mask 0xF0 · Data 0x05"]);
+    assert_eq!(copies(&back[1])[4], ("Copy mask  0xF0", "0xF0"));
 }
 
 fn frame_rows(byte: u8) -> Vec<u8> {
@@ -188,9 +377,15 @@ fn mipiの表を読む() {
     let rows = run(&h, "mipi", "", Some(&t));
     assert_eq!(rows.len(), 3, "{:?}", rows);
     assert_eq!(rows[0].title, "ACTIVE");
-    assert_eq!(rows[0].subtitle, "Register Write · SA 0x6 · 0x1C PM_TRIG ← 0x38 · Active, mask 111, trig 000 · parity OK");
+    let summary = "Register Write · SA 0x6 · Addr 0x1C · Data 0x38";
+    assert_eq!(rows[0].subtitle, format!("{summary} · parity OK"));
+    assert_eq!(rows[0].copy, "1001100101110010011100000");
+    assert_eq!(copies(&rows[0]), vec![
+        ("Copy bits  1001100101110010011100000", "1001100101110010011100000"),
+        ("Copy  Register Write · SA 0x6 · Addr 0x1C · Data 0x38", summary),
+    ]);
     assert_eq!(rows[1].title, "LOW_POW");
-    assert_eq!(rows[1].subtitle, "Register Write · SA 0x6 · 0x1C PM_TRIG ← 0x80 · Low Power, mask 000, trig 000 · parity OK");
+    assert_eq!(rows[1].subtitle, "Register Write · SA 0x6 · Addr 0x1C · Data 0x80 · parity OK");
     assert_eq!(rows[2].title, "Empty");
     assert_eq!(rows[2].subtitle, "No command");
     // 見出しだけ大文字小文字が違っても読む. SSCがない列, ビットが足りない列
@@ -203,7 +398,7 @@ fn mipiの表を読む() {
     assert!(rows[0].subtitle.contains("more bits for the command frame"), "{:?}", rows);
     // 表でないクリップボードは使い方
     let rows = run(&h, "mipi", "", Some("hello"));
-    assert_eq!(rows[1].fill.as_deref(), Some("mipi cmd=w "));
+    assert_eq!(rows[0].title, "SA CMD …");
 }
 
 #[test]
@@ -378,9 +573,9 @@ fn 溜まった古い要求は捨てて最新だけ実行する() {
 #[test]
 fn コマンドフレームのパリティはsaを含む() {
     let h = mipi_host();
-    // SAの1の数が偶数(6)と奇数(7)で, コマンドフレームのPが変わる(ユーザーの資料: コマンドフレーム13ビットの1が奇数個)
+    // SAの1の数が偶数(6)と奇数(7)で, コマンドフレームのPが変わる
     for (sa, p) in [("6", "1"), ("7", "0")] {
-        let r = run(&h, "mipi", &format!("cmd=w sa={sa} addr=1C data=38"), None);
+        let r = run(&h, "mipi", &format!("{sa} w 1C 38"), None);
         assert_eq!(r[0].band[4].bits, p);
         assert!(run(&h, "mipi", &r[0].copy, None).iter().all(|x| !x.bad));
     }
