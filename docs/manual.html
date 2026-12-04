@@ -1137,7 +1137,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   <div class="docs-layout">
     <aside class="docs-sidebar" id="docs-nav" aria-label="ドキュメントナビゲーション">
       <div class="nav-group">
-        <p class="nav-group__title">Hikidashi 0.2.30</p>
+        <p class="nav-group__title">Hikidashi 0.2.31</p>
         <ul class="nav-list">
           <li><a href="#main" aria-current="page">マニュアル</a></li>
           <li><a href="#about">Hikidashiとは</a></li>
@@ -1196,7 +1196,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
     <main id="main" class="docs-main">
       <header class="docs-page-header">
-        <p class="docs-eyebrow">Hikidashi 0.2.30</p>
+        <p class="docs-eyebrow">Hikidashi 0.2.31</p>
         <h1>Hikidashiのマニュアル</h1>
         <p class="docs-desc">日本語のファイルも, もらったパスも, すぐ開くWindows用ランチャーの使い方です.</p>
       </header>
@@ -1590,7 +1590,7 @@ git clone https://github.com/maonthemoon/hikidashi.git</code></pre>
               <tr><td><code>mipi 6 w 1C 38</code></td><td>Register Writeのビット列の帯. <kbd>Enter</kbd>でSSCの<code>10</code>からのビット列をコピー</td></tr>
               <tr><td><code>mipi 6 er 3 1C FFFFFFFF</code></td><td>Extended Register Read(BC 3 = 4バイト)のビット列. 読んだデータは省いてもよい(データの前の<code>B</code>まで)</td></tr>
               <tr><td><code>mipi 6 </code></td><td>種類の一覧. <code>w0</code>(Register 0 Write), <code>w</code>, <code>r</code>(Register Write, Read), <code>ew</code>, <code>er</code>(Extended), <code>ewl</code>, <code>erl</code>(Extended Long), <code>mw</code>(Masked Write)</td></tr>
-              <tr><td><code>mipi</code>だけ</td><td>クリップボードのビット列か, Excelの表(SCLKの列とデータの列)を読む. なければSAの案内</td></tr>
+              <tr><td><code>mipi</code>だけ</td><td>クリップボードのビット列か, Excelの表(SCLKの列とデータの列)を読む. データの列だけ(1ビットが2行ずつ並んだもの)でも読む. なければSAの案内</td></tr>
             </tbody>
           </table>
         </div>

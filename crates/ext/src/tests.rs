@@ -333,6 +333,31 @@ fn mipiのクリップボードのビット列() {
 }
 
 #[test]
+fn mipiのデータの列だけを読む() {
+    // 表のデータの列だけを写したもの. 1ビットがSCLKの1と0の2行に並ぶ
+    let h = mipi_host();
+    let bits = "1001100000000011011010010000000010";
+    let col: String = bits.chars().flat_map(|c| [c, c]).map(|c| format!("{c}\r\n")).collect();
+    let summary = "Extended Register Write · SA 0x6 · Addr 0xB4 · Data 0x00";
+    let r = run(&h, "mipi", "", Some(&col));
+    assert_eq!(r[1].title, summary, "{:?}", r);
+    assert_eq!(r[1].subtitle, "From the clipboard · 2 rows per bit · SSC + 32 bits · parity OK");
+    assert_eq!(copies(&r[1])[1].1, bits);
+    // 前の何も送っていない行, 最後のBの1行がない, 後ろの0の行
+    let col2 = format!("0\n0\n{}0\n0\n", &col[..col.len() - 3]);
+    let r = run(&h, "mipi", "", Some(&col2));
+    assert_eq!(r[1].title, summary, "{:?}", r);
+    // 打っても読む
+    let typed: String = bits.chars().flat_map(|c| [c, c, ' ']).collect();
+    let r = run(&h, "mipi", &typed, None);
+    assert_eq!(r[1].title, summary, "{:?}", r);
+    assert_eq!(r[1].subtitle, "2 rows per bit · SSC + 32 bits · parity OK");
+    // そろっていないものは今までどおり誤り
+    let r = run(&h, "mipi", "1100 0011", None);
+    assert!(r.iter().any(|x| x.title == "The SSC must be 10"), "{:?}", r);
+}
+
+#[test]
 fn mipiの設定のコマンド() {
     let h = mipi_host();
     let r = run(&h, "mipi", "6 mw 40 F0 05", None);

@@ -2,7 +2,7 @@
 //   mipi 10 0110 010 11100 1 00111000 0 0  SSCから最後のBまでのビット列を読み解く
 //   mipi 6 w 1C 38                        SA, 種類, アドレス, データを指定してビット列を作る
 //   mipi 6 er 3 1C FFFFFFFF               BCはバイト数−1. 名前付きの欄(addr=1Cなど)も使える
-//   mipi                                  クリップボードのビット列か表(SCLKの列とデータの列)を読む
+//   mipi                                  クリップボードのビット列か表(SCLKの列とデータの列. データの列だけでもよい)を読む
 // Masked Writeはconfig.tomlの[ext.mipi] masked_write にコマンドの8ビットを書いたときだけ使える.
 export const meta = { title: "MIPI RFFE", keyword: "mipi", clipboard: true, calc: true };
 
@@ -490,6 +490,33 @@ function readTable(text) {
   return { ci, rows, cols };
 }
 
+// 表の終わり. 最後のBのクロックは書かないことがあるので, 最後の1ビットだけはなくてもよい.
+// 最後のBより後の0(何も送っていない行)は捨てる.
+function fitEnd(bits, mask) {
+  const r = decode(bits, mask);
+  const end = r.total + 2;
+  if (r.total && bits.length === end - 1) return bits + "0";
+  if (r.total && bits.length > end && /^0*$/.test(bits.slice(end))) return bits.slice(0, end);
+  return bits;
+}
+
+// データの列だけを写したとき. 表は1ビットをSCLKの1と0の2行で書くので, 同じ値が2つずつ並び,
+// SSCは1 1 0 0になる. 2つずつそろっていて, 間引くと誤りのないコマンドになるときだけ間引く
+// (SSCは10なので, 1100で始まるビット列はほかの読み方では必ず誤り).
+function fromColumn(bits, mask) {
+  let s = bits.replace(/^0+/, "");
+  if (!s.startsWith("1100")) return "";
+  if (s.length % 2) s += s[s.length - 1];
+  let half = "";
+  for (let i = 0; i < s.length; i += 2) {
+    if (s[i] !== s[i + 1]) return "";
+    half += s[i];
+  }
+  half = fitEnd(half, mask);
+  const r = decode(half, mask);
+  return r.cmd && !r.next && !r.errors.length ? half : "";
+}
+
 // 表の1列. 最後のBのクロックは書かないことがあるので, 最後の1ビットだけはなくてもよい.
 function readColumn(t, col, mask) {
   const clk = t.rows.map((r) => r[t.ci]);
@@ -505,10 +532,8 @@ function readColumn(t, col, mask) {
   if (ssc < 0) return { text: "SSC not found (data falls from 1 to 0 while SCLK stays 0)" };
   let bits = SSC;
   for (let j = ssc; j < d.length; j++) if (clk[j] === "1") bits += d[j] === "1" ? "1" : "0";
-  let r = decode(bits, mask);
-  const end = r.total + 2;
-  if (r.total && bits.length === end - 1) r = decode((bits += "0"), mask);
-  else if (r.total && bits.length > end && /^0*$/.test(bits.slice(end))) r = decode((bits = bits.slice(0, end)), mask);
+  bits = fitEnd(bits, mask);
+  const r = decode(bits, mask);
   if (r.next) {
     return { text: `${13 - r.length} more bits for the command frame · The command frame is 13 bits (SA 4, command 8, parity 1). ${r.length} typed` };
   }
@@ -533,6 +558,8 @@ export function search(query, ctx) {
     const clip = ctx.clipboard || "";
     if (onlyBits(clip)) {
       const bits = clean(clip);
+      const half = fromColumn(bits, mask);
+      if (half) return breakdown(half, mask, "From the clipboard · 2 rows per bit");
       if (bits.length >= 15 && bits.length <= 400) return breakdown(bits, mask, "From the clipboard");
     }
     const t = readTable(clip);
@@ -550,6 +577,8 @@ export function search(query, ctx) {
   }
   if (onlyBits(q)) {
     const bits = clean(q);
+    const half = fromColumn(bits, mask);
+    if (half) return breakdown(half, mask, "2 rows per bit");
     if (bits.length >= 2) return breakdown(bits, mask);
   }
   return fromArgs(q, raw, mask);
