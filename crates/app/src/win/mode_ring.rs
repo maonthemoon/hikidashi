@@ -1,6 +1,6 @@
 //! 入力欄の印から開くモードボタン(K84). 画素ごとの透明度を持つ窓に描く.
 
-use super::{indexer, paint, parts, storage, theme, util, with_app, App};
+use super::{paint, parts, storage, theme, util, with_app, App};
 use hikidashi_core::modering::{self, LabelSide, LabelWidths, Placement, Point, Pop, Rect, RingItem, RingKind};
 use std::ptr::null_mut;
 use std::sync::OnceLock;

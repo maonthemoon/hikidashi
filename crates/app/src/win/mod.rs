@@ -537,6 +537,10 @@ impl App {
         if self.mode == Mode::Wsl || (matches!(pathlike::detect(&input), Some(pathlike::Pasted::WslPath(_))) && self.wsl_root().is_none()) {
             self.shared.request_wsl();
         }
+        // Boxのフォルダーがなかったときは, `bx `を打ったときに確かめ直してもらう(K115)
+        if self.mode == Mode::Box {
+            self.shared.request_box();
+        }
         // ファイルの検索を先に頼み, 別のスレッドで探す間にファイル以外の結果を作る(K101).
         // 届いた結果(WM_APP_FILES)はこの関数を抜けてから受け取るので, 下で`pending`を置くのが先になる
         let mut files = false;
@@ -992,6 +996,7 @@ impl App {
     /// `select_all`なら前回の入力を全選択で残す(A3). 選んだ文字や`--query`の文字を入れて出すときは, カーソルを末尾に置く
     fn show_inner(&mut self, select_all: bool) {
         let _d = diag::doing("show the window");
+        self.shared.note_shown();
         self.remove_mode_ring();
         self.sync_theme();
         let t0 = self.stats.hotkey_at.take().unwrap_or_else(Instant::now);
