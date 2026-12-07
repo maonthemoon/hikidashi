@@ -72,7 +72,9 @@ impl Ring {
             right: corners[1].x as f32, bottom: corners[1].y as f32,
         };
         let fonts = Fonts::new(scale)?;
-        let items = modering::ring_items(&app.config, indexer::box_dir(&app.config).is_some(), app.outlook_installed);
+        // Boxのフォルダーには問い合わせず, 裏の処理が確かめた結果を使う(K114)
+        let box_found = app.shared.box_available.lock().unwrap().unwrap_or(false);
+        let items = modering::ring_items(&app.config, box_found, app.outlook_installed);
         let measure = Layer::new(1, 1)?;
         let sizes = measure.draw(|g| {
             let check_width = fonts.measure(g, "✓", &fonts.bold) + 3.0 * scale;

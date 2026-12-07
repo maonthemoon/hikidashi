@@ -3,6 +3,9 @@
 //! 0.3秒以上返事がなければ, そのとき画面のスレッドが何をしていたか(`doing`で書いたもの)を覚えておき,
 //! 返事が来たら`hikidashi.log`に`ui: no response for 1234 ms (doing: icon C:\…)`と書く.
 //! 打った文字はログに書かない(長さだけ).
+//! 画面が5秒以上止まったら, 戻るのを待たずにその時点でも書く. 裏のスレッドがファイルの場所に問い合わせている間も
+//! `bg`で見張り, 決めた時間を超えたらすぐに書く(オフラインで起動したとき, Hikidashiを止めるまでエクスプローラーが固まった.
+//! 止めると戻るので, 戻ってから書くのでは残らない).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -14,6 +17,53 @@ pub const WM_APP_PING: u32 = 0x8000 + 30;
 
 static DOING: Mutex<String> = Mutex::new(String::new());
 static PONG: AtomicU64 = AtomicU64::new(0);
+
+/// 裏のスレッドが今問い合わせていること(スレッド名, 内容, 始めた時刻, 書くまでの時間, 書いたか)
+struct BgItem {
+    id: u64,
+    thread: String,
+    what: String,
+    start: Instant,
+    limit: Duration,
+    logged: bool,
+}
+
+static BG: Mutex<Vec<BgItem>> = Mutex::new(Vec::new());
+static BG_ID: AtomicU64 = AtomicU64::new(0);
+
+/// 裏のスレッドがこれから行うこと(フォルダーの確認など, 相手が返事をしないと止まるもの).
+/// `limit`を過ぎても終わらなければ`stuck: …`をログに書き, 終わったら`… done after N ms`を書く
+pub fn bg(what: impl Into<String>, limit: Duration) -> Bg {
+    let id = BG_ID.fetch_add(1, Ordering::Relaxed);
+    let thread = std::thread::current().name().unwrap_or("?").to_string();
+    BG.lock().unwrap().push(BgItem { id, thread, what: what.into(), start: Instant::now(), limit, logged: false });
+    Bg { id }
+}
+
+pub struct Bg {
+    id: u64,
+}
+
+impl Drop for Bg {
+    fn drop(&mut self) {
+        let mut v = BG.lock().unwrap();
+        if let Some(i) = v.iter().position(|b| b.id == self.id) {
+            let b = v.remove(i);
+            if b.logged {
+                super::storage::log(&format!("{}: {} done after {} ms", b.thread, b.what, b.start.elapsed().as_millis()));
+            }
+        }
+    }
+}
+
+/// 時間を超えた裏の問い合わせを書く(1つにつき1回)
+fn log_stuck_bg() {
+    let mut v = BG.lock().unwrap();
+    for b in v.iter_mut().filter(|b| !b.logged && b.start.elapsed() >= b.limit) {
+        b.logged = true;
+        super::storage::log(&format!("stuck: {}: {} for {} s so far", b.thread, b.what, b.start.elapsed().as_secs()));
+    }
+}
 
 /// 画面のスレッドがこれから行うこと. 返したものを捨てると元に戻る(入れ子にできる)
 pub fn doing(what: impl Into<String>) -> Doing {
@@ -46,10 +96,14 @@ pub fn start(hwnd: HWND) {
             let mut seq = 0u64;
             let mut sent = Instant::now();
             let mut seen: Option<String> = None;
+            // 止まっている間に, 5秒の時点で書いたか
+            let mut stuck_logged = false;
             loop {
                 std::thread::sleep(Duration::from_millis(100));
+                log_stuck_bg();
                 let answered = PONG.load(Ordering::Relaxed) >= seq;
                 if answered {
+                    stuck_logged = false;
                     if let Some(what) = seen.take() {
                         let ms = sent.elapsed().as_millis();
                         super::storage::log(&format!("ui: no response for {ms} ms (doing: {})", if what.is_empty() { "unknown" } else { &what }));
@@ -67,6 +121,10 @@ pub fn start(hwnd: HWND) {
                 } else if seen.is_none() && sent.elapsed() >= Duration::from_millis(300) {
                     // 止まっている間に, 何をしていたかを覚える
                     seen = Some(DOING.lock().unwrap().clone());
+                } else if !stuck_logged && sent.elapsed() >= Duration::from_secs(5) {
+                    stuck_logged = true;
+                    let what = seen.clone().unwrap_or_default();
+                    super::storage::log(&format!("stuck: ui: no response for 5 s so far (doing: {})", if what.is_empty() { "unknown" } else { &what }));
                 }
             }
         })

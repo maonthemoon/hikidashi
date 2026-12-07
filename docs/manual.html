@@ -1160,7 +1160,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   <div class="docs-layout">
     <aside class="docs-sidebar" id="docs-nav" aria-label="ドキュメントナビゲーション">
       <div class="nav-group">
-        <p class="nav-group__title">Hikidashi 0.2.31</p>
+        <p class="nav-group__title">Hikidashi 0.2.32</p>
         <ul class="nav-list">
           <li><a href="#main" aria-current="page">マニュアル</a></li>
           <li><a href="#about">Hikidashiとは</a></li>
@@ -1219,7 +1219,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
     <main id="main" class="docs-main">
       <header class="docs-page-header">
-        <p class="docs-eyebrow">Hikidashi 0.2.31</p>
+        <p class="docs-eyebrow">Hikidashi 0.2.32</p>
         <h1>Hikidashiのマニュアル</h1>
         <p class="docs-desc">日本語のファイルも, もらったパスも, すぐ開くWindows用ランチャーの使い方です.</p>
       </header>
@@ -1520,7 +1520,7 @@ git clone https://github.com/maonthemoon/hikidashi.git</code></pre>
         <p>表は記号のまま並び, 画像, 数式, 図は出ません. ChatGPTには書いた文字(記号つき)をそのまま渡します. 記号を隠さず薄く見せたいときは, <a href="#settings">設定</a>の<code>Web</code>で<code>Hide Markdown marks</code>をオフにします.</p>
 
         <h2 id="wsl">WSLのファイルを探す</h2>
-        <p><code>w </code>に続けて名前の一部を打つと, WSLのホームのファイルとフォルダーが出ます. 開き方はふだんのファイルと同じです. WSLの一覧は, 初めて<code>w </code>を打ったときと, 前に読んでから5分たっていたときに読み直します. 読んでいる間は一番下に<code>Reading WSL…</code>と出て, 前の一覧で探せます. WSLを使わない日はWSLを起こしません. WSLが入っていないPCでは, <code>w </code>と打つと<code>WSL is not installed</code>と出ます(Box Driveがないときの<code>bx </code>は<code>Box Drive was not found</code>).</p>
+        <p><code>w </code>に続けて名前の一部を打つと, WSLのホームのファイルとフォルダーが出ます. 開き方はふだんのファイルと同じです. WSLの一覧は, 初めて<code>w </code>を打ったときと, 前に読んでから5分たっていたときに読み直します. 読んでいる間は一番下に<code>Reading WSL…</code>と出て, 前の一覧で探せます. WSLを使わない日はWSLを起こしません. WSLが入っていないPCでは, <code>w </code>と打つと<code>WSL is not installed</code>と出ます(Box Driveがないときと, サインインしていないとき(オフラインなど)の<code>bx </code>は<code>Box Drive was not found</code>).</p>
 
         <h2 id="kill">プロセスを終わらせる</h2>
         <p><code>k </code>と打つと, 動いているソフトが1つ1行で出ます. 続けてソフトの名前, exe名, ウィンドウのタイトルの一部を打つと絞れます. <kbd>Enter</kbd>を押すと, そのソフトのプロセスを全部終わらせます. 2つ以上のプロセスをまとめた行(右端が<code>kill 2</code>など)と, ウィンドウのないプロセスの行は, 1回目の<kbd>Enter</kbd>では終わらせず, 2行目が<code>Press Enter again to end 2 processes</code>になります. もう一度<kbd>Enter</kbd>を押すと終わります(保存していないメモ帳などをまとめて終わらせないため). <kbd>→</kbd>のメニューの<code>Kill</code>は1回で終わらせます. ただし<code>k </code>だけを打ったときは, どの行も選ばれていない形で出るので, <kbd>Enter</kbd>を押しても何も終わりません(うっかり終わらせないため). <kbd>↓</kbd>かクリックで行を選んでから押します. 固まったExcelを落とすときなどに使います. 右端の<code>kill</code>がクレイ色なのは, ほかの行と違って開くのではなく終わらせることを示すためです.</p>
@@ -1802,8 +1802,8 @@ export function search(query) {
           <table>
             <thead><tr><th>対象</th><th>作り直すとき</th></tr></thead>
             <tbody>
-              <tr><td>ユーザーフォルダー(<code>%USERPROFILE%</code>)</td><td>検索するフォルダーごとに変更を見張り, 変わってから0.5秒たったら, 変わったフォルダーの索引だけを作り直す(ファイルが多いと, 作り直しの間を空ける. ネットワークドライブは, ほかの人の変更でも作り直すので10分空ける. すぐ見たいときは<code>Rebuild index</code>)</td></tr>
-              <tr><td>Box(Box Driveの手元のデータ<code>sync.db</code>から読む. フォルダーは見に行かない)</td><td>Box Driveのデータが変わったとき(最短5分おき). 起動した直後は下に<code>Reading Box Drive…</code></td></tr>
+              <tr><td>ユーザーフォルダー(<code>%USERPROFILE%</code>)</td><td>検索するフォルダーごとに変更を見張り, 変わってから0.5秒たったら, 変わったフォルダーの索引だけを作り直す(ファイルが多いと, 作り直しの間を空ける. ネットワークドライブは, ほかの人の変更でも作り直すので10分空ける. すぐ見たいときは<code>Rebuild index</code>). 見つからないフォルダー(つながっていない共有フォルダーなど)は飛ばし, 5分おきに見に行く. 見つかれば索引を作るので, 起動し直さなくてよい</td></tr>
+              <tr><td>Box(Box Driveの手元のデータ<code>sync.db</code>から読む. フォルダーは見に行かない)</td><td>Box Driveのデータが変わったとき(最短5分おき). 起動した直後は下に<code>Reading Box Drive…</code>. Box Driveにサインインしていない(オフラインなど)ときは探さず, 5分おきに見に行く</td></tr>
               <tr><td>WSLのホーム</td><td><code>w </code>を打ったとき(前に読んでから5分たっていれば)</td></tr>
               <tr><td>アプリ(スタートメニュー, デスクトップのアプリのショートカット, ストアアプリ. スタートアップ, 説明書, Webページ, インストーラーは入れない)</td><td>スタートメニューかデスクトップが変わったとき</td></tr>
             </tbody>
