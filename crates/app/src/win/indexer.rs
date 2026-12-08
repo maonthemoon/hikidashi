@@ -206,15 +206,17 @@ fn sync_root_from_data() -> Option<PathBuf> {
     Some(PathBuf::from(expand(&line)))
 }
 
-/// Boxのフォルダー(手元の根). 設定の`box_dir`, なければ`sync_root_folder.txt`, なければ`%USERPROFILE%\Box`
+/// Boxのフォルダー(手元の根). 設定の`box_dir`, なければ`sync_root_folder.txt`, なければ`%USERPROFILE%\Box`.
+/// フォルダーがあっても中が空なら, サインインしていない(オフラインなど)と見てNone.
+/// オフラインで起動するとBox Driveのフォルダーは空のまま残り, 開けないBoxのファイルを出していたため(K116)
 pub fn box_dir(cfg: &Config) -> Option<PathBuf> {
-    if !cfg.files.box_dir.trim().is_empty() {
-        let p = PathBuf::from(expand(cfg.files.box_dir.trim()));
-        return p.is_dir().then_some(p);
-    }
-    sync_root_from_data()
-        .filter(|p| p.is_dir())
-        .or_else(|| Some(PathBuf::from(storage::env("USERPROFILE")).join("Box")).filter(|p| p.is_dir()))
+    let p = if !cfg.files.box_dir.trim().is_empty() {
+        PathBuf::from(expand(cfg.files.box_dir.trim()))
+    } else {
+        sync_root_from_data().filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from(storage::env("USERPROFILE")).join("Box"))
+    };
+    let has_items = std::fs::read_dir(&p).is_ok_and(|mut r| r.next().is_some());
+    has_items.then_some(p)
 }
 
 /// ユーザーフォルダーの巡回から外すBoxのフォルダー. Boxのフォルダーには問い合わせない(あるかも確かめない).
@@ -707,6 +709,9 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
     let mut forced = true;
     let mut last_request = shared.box_request.load(Ordering::Relaxed);
     let mut requested = false;
+    // Boxのフォルダーがなかったときだけ使う. 5分たってから窓を出したら`opened`を立てる
+    let mut open_wait: Option<OpenWait> = None;
+    let mut opened = false;
     loop {
         let cfg = shared.config.lock().unwrap().clone();
         let gap = Duration::from_secs(5 * 60);
@@ -727,11 +732,13 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
                 let stamp = (db.clone(), box_db_stamp(&db));
                 let changed = last_stamp.as_ref() != Some(&stamp);
                 let due = last_read.is_none_or(|t| t.elapsed() >= gap);
-                // Boxのフォルダーがなかったときは, 時間では見に行かない. `sync.db`が変わったとき(サインインなど)と,
-                // `bx `を打ったとき(前に確かめてから10秒たっていれば)に見に行く(K115)
+                // Boxのフォルダーがなかった(空だった)ときは, 時間でも`sync.db`の変更でも見に行かない. Box Driveはオフラインでも
+                // `sync.db-wal`を書き換えるため(K116). `bx `を打ったとき(前に確かめてから10秒たっていれば)と,
+                // 5分たってからHikidashiを開いたときに見に行く(K115, K116)
                 let no_folder = last_error == "no folder";
-                let retry = no_folder && (changed || (requested && last_read.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))));
+                let retry = no_folder && (opened || (requested && last_read.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))));
                 requested = false;
+                opened = false;
                 if forced || retry || (!no_folder && changed && due) {
                     // Boxのフォルダーがあるか(Box Driveにサインインしているか). 問い合わせるのは, 読み直すときにこのスレッドだけ(K114)
                     let folder = {
@@ -745,8 +752,9 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
                     }
                     let Some(folder) = folder else {
                         if last_error != "no folder" {
-                            storage::log("box drive: Box folder not found, e.g. not signed in (Box is not searched until sync.db changes or bx is typed)");
+                            storage::log("box drive: Box folder not found or empty, e.g. not signed in or offline (Box is not searched until bx is typed or Hikidashi is opened after 5 min)");
                         }
+                        open_wait = Some(OpenWait::new(gap));
                         last_error = "no folder".into();
                         shared.tables.lock().unwrap()[SLOT_BOX] = None;
                         *shared.box_lookup.lock().unwrap() = None;
@@ -754,12 +762,13 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
                         last_read = Some(Instant::now());
                         post(hwnd, WM_APP_INDEX);
                         forced = false;
-                        wait_box(&shared, &mut last_rebuild, &mut forced, &mut last_request, &mut requested);
+                        wait_box(&shared, &mut last_rebuild, &mut forced, &mut last_request, &mut requested, &mut open_wait, &mut opened);
                         if shared.quit.load(Ordering::Relaxed) {
                             return;
                         }
                         continue;
                     };
+                    open_wait = None;
                     let t0 = Instant::now();
                     shared.set_status(SLOT_BOX, "Reading Box Drive…".into());
                     post(hwnd, WM_APP_INDEX);
@@ -804,7 +813,7 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
             }
         }
         forced = false;
-        wait_box(&shared, &mut last_rebuild, &mut forced, &mut last_request, &mut requested);
+        wait_box(&shared, &mut last_rebuild, &mut forced, &mut last_request, &mut requested, &mut open_wait, &mut opened);
         if shared.quit.load(Ordering::Relaxed) {
             return;
         }
@@ -812,8 +821,8 @@ fn box_loop(shared: Arc<Shared>, hwnd: Hwnd) {
 }
 
 /// Boxの次の確認まで1分待つ. 手動の作り直し(トレイの`Rebuild index`や設定の保存)なら, すぐ読み直す(`forced`を立てる).
-/// `bx `を打ったら(`requested`を立てる), すぐ戻る
-fn wait_box(shared: &Shared, last_rebuild: &mut u64, forced: &mut bool, last_request: &mut u64, requested: &mut bool) {
+/// `bx `を打ったら(`requested`を立てる), すぐ戻る. Boxのフォルダーがなかったときは, 5分たってから窓を出しても(`opened`を立てる)すぐ戻る
+fn wait_box(shared: &Shared, last_rebuild: &mut u64, forced: &mut bool, last_request: &mut u64, requested: &mut bool, open_wait: &mut Option<OpenWait>, opened: &mut bool) {
     let until = Instant::now() + Duration::from_secs(60);
     while Instant::now() < until {
         if shared.quit.load(Ordering::Relaxed) {
@@ -829,6 +838,11 @@ fn wait_box(shared: &Shared, last_rebuild: &mut u64, forced: &mut bool, last_req
         if q != *last_request {
             *last_request = q;
             *requested = true;
+            return;
+        }
+        if open_wait.as_mut().is_some_and(|w| w.ready(shared)) {
+            *open_wait = None;
+            *opened = true;
             return;
         }
         std::thread::sleep(Duration::from_millis(500));
