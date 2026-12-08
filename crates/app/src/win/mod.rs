@@ -537,10 +537,6 @@ impl App {
         if self.mode == Mode::Wsl || (matches!(pathlike::detect(&input), Some(pathlike::Pasted::WslPath(_))) && self.wsl_root().is_none()) {
             self.shared.request_wsl();
         }
-        // Boxのフォルダーがなかったときは, `bx `を打ったときに確かめ直してもらう(K115)
-        if self.mode == Mode::Box {
-            self.shared.request_box();
-        }
         // ファイルの検索を先に頼み, 別のスレッドで探す間にファイル以外の結果を作る(K101).
         // 届いた結果(WM_APP_FILES)はこの関数を抜けてから受け取るので, 下で`pending`を置くのが先になる
         let mut files = false;
@@ -618,6 +614,10 @@ impl App {
             _ => true,
         };
         if !available {
+            // Boxのフォルダーがなかったときは, `bx `を打ったときに確かめ直してもらう(K115)
+            if self.mode == Mode::Box {
+                self.shared.request_box();
+            }
             return router::search_notice(self.mode, text, false).map(|row| vec![row]);
         }
         if self.mode == Mode::Clipboard {
