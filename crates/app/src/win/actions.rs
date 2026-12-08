@@ -27,13 +27,14 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
+    SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK, CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
     UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_V};
 use windows::Win32::UI::Shell::{AssocQueryStringW, SHEmptyRecycleBinW, ShellExecuteW, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, SHERB_NOCONFIRMATION, SHERB_NOSOUND};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LockSetForegroundWindow,
+    EnumWindows, GetAncestor, GetForegroundWindow, MsgWaitForMultipleObjects, ShowWindowAsync, CHILDID_SELF, EVENT_OBJECT_SHOW, GA_ROOT, OBJID_WINDOW, QS_ALLINPUT,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LockSetForegroundWindow,
     PeekMessageW, PostMessageW, SetForegroundWindow, ShowWindow, LSFW_LOCK, LSFW_UNLOCK, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE,
 };
 
@@ -368,16 +369,20 @@ impl ChatGptTarget {
         }
         let started = Instant::now();
         log("chatgpt: preloading in a hidden window");
-        if cmd.arg(&self.home).creation_flags(CREATE_NO_WINDOW).spawn().is_err() {
-            unlock_chatgpt_foreground();
-            log("chatgpt: no new browser window to hide");
-            return None;
-        }
         let stopped = Arc::new(Mutex::new(false));
         let worker_stopped = Arc::clone(&stopped);
         let owner = owner.0 as isize;
         let exe_name = self.exe_name.to_ascii_lowercase();
-        std::thread::spawn(move || find_and_hide_chatgpt(HWND(owner as *mut _), previous, started, &worker_stopped, &exe_name));
+        // ウィンドウが出た知らせを取りこぼさないよう, フックを付け終えてからブラウザーを起動する
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || find_and_hide_chatgpt(HWND(owner as *mut _), previous, started, &worker_stopped, &exe_name, ready_tx));
+        let _ = ready_rx.recv_timeout(Duration::from_millis(500));
+        if cmd.arg(&self.home).creation_flags(CREATE_NO_WINDOW).spawn().is_err() {
+            *stopped.lock().unwrap() = true;
+            unlock_chatgpt_foreground();
+            log("chatgpt: no new browser window to hide");
+            return None;
+        }
         Some(stopped)
     }
 }
@@ -512,6 +517,25 @@ fn close_hidden_chatgpt(hwnd: HWND) {
     }
 }
 
+/// 先読みで開いたブラウザーのウィンドウか. 前からあったもの, 見えないもの, 小さいもの, 別のexeのものは除く
+fn is_new_browser_window(hwnd: HWND, previous: &HashSet<isize>, expected_exe: &str) -> bool {
+    unsafe {
+        if previous.contains(&(hwnd.0 as isize)) || !IsWindowVisible(hwnd).as_bool() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || !is_preload_window(&dark::class_name(hwnd), rect.right - rect.left, rect.bottom - rect.top)
+        {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let exe = winlist::process_path(pid);
+        Path::new(&exe).file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(expected_exe))
+    }
+}
+
 fn new_browser_window(previous: &HashSet<isize>, expected_exe: &str) -> Option<HWND> {
     struct Scan<'a> {
         previous: &'a HashSet<isize>,
@@ -520,22 +544,7 @@ fn new_browser_window(previous: &HashSet<isize>, expected_exe: &str) -> Option<H
     }
     unsafe extern "system" fn scan(hwnd: HWND, data: LPARAM) -> BOOL {
         let state = &mut *(data.0 as *mut Scan<'_>);
-        if state.previous.contains(&(hwnd.0 as isize)) || !IsWindowVisible(hwnd).as_bool() {
-            return true.into();
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok()
-            && is_preload_window(&dark::class_name(hwnd), rect.right - rect.left, rect.bottom - rect.top)
-        {
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let exe = winlist::process_path(pid);
-            let Some(file_name) = Path::new(&exe).file_name().and_then(|name| name.to_str()) else {
-                return true.into();
-            };
-            if !file_name.eq_ignore_ascii_case(state.expected_exe) {
-                return true.into();
-            }
+        if is_new_browser_window(hwnd, state.previous, state.expected_exe) {
             state.found = Some(hwnd);
             return false.into();
         }
@@ -544,6 +553,73 @@ fn new_browser_window(previous: &HashSet<isize>, expected_exe: &str) -> Option<H
     let mut state = Scan { previous, expected_exe, found: None };
     let _ = unsafe { EnumWindows(Some(scan), LPARAM(&mut state as *mut _ as isize)) };
     state.found
+}
+
+/// 先読みのウィンドウを待つスレッドだけが使う. フックの知らせ(`on_window_shown`)が見つけたウィンドウを置く
+struct ShowWatch {
+    previous: HashSet<isize>,
+    expected_exe: String,
+    found: Option<HWND>,
+}
+
+thread_local! {
+    static SHOW_WATCH: std::cell::RefCell<Option<ShowWatch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// ウィンドウが出た知らせ. 先読みのウィンドウなら, その場で隠す(2msごとに探すより早く, 画面にほとんど出さないため)
+unsafe extern "system" fn on_window_shown(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    SHOW_WATCH.with(|watch| {
+        let Ok(mut watch) = watch.try_borrow_mut() else { return };
+        let Some(watch) = watch.as_mut() else { return };
+        if watch.found.is_none() && is_new_browser_window(hwnd, &watch.previous, &watch.expected_exe) {
+            // 相手のスレッドを待たない
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_HIDE) };
+            watch.found = Some(hwnd);
+        }
+    });
+}
+
+/// 先読みのウィンドウを待つ. ウィンドウが出た知らせで見つけ, 知らせを取りこぼしたときのために2msごとに探しもする.
+/// 2つ目は, 見つけたのが知らせによるものか
+fn wait_for_chatgpt_window(previous: HashSet<isize>, expected_exe: &str, deadline: Instant, stopped: &Mutex<bool>, ready: std::sync::mpsc::Sender<()>) -> (Option<HWND>, bool) {
+    SHOW_WATCH.with(|watch| *watch.borrow_mut() = Some(ShowWatch { previous, expected_exe: expected_exe.to_owned(), found: None }));
+    let hook = unsafe {
+        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_window_shown), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+    };
+    if hook.is_invalid() {
+        log("chatgpt: could not watch for the new window, looking for it instead");
+    }
+    let _ = ready.send(());
+    let found_by_event = || SHOW_WATCH.with(|watch| watch.borrow().as_ref().and_then(|watch| watch.found));
+    let result = loop {
+        if *stopped.lock().unwrap() {
+            break (None, false);
+        }
+        // 知らせはPeekMessageの中で`on_window_shown`に届く
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {}
+        if let Some(hwnd) = found_by_event() {
+            break (Some(hwnd), true);
+        }
+        let scanned = SHOW_WATCH.with(|watch| watch.borrow().as_ref().and_then(|watch| new_browser_window(&watch.previous, &watch.expected_exe)));
+        if let Some(hwnd) = scanned {
+            break (Some(hwnd), false);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break (None, false);
+        }
+        let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(2)).as_millis().max(1) as u32;
+        let _ = unsafe { MsgWaitForMultipleObjects(None, false, wait, QS_ALLINPUT) };
+    };
+    if !hook.is_invalid() {
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
+    SHOW_WATCH.with(|watch| watch.borrow_mut().take());
+    result
 }
 
 fn poll_until<T>(deadline: Instant, interval_ms: u64, mut read: impl FnMut() -> Option<T>) -> Option<T> {
@@ -556,13 +632,8 @@ fn poll_until<T>(deadline: Instant, interval_ms: u64, mut read: impl FnMut() -> 
     None
 }
 
-fn find_and_hide_chatgpt(owner: HWND, previous: HashSet<isize>, started: Instant, stopped: &Mutex<bool>, expected_exe: &str) {
-    let found = poll_until(started + CHATGPT_WINDOW_WAIT, 2, || {
-        if *stopped.lock().unwrap() {
-            return Some(None);
-        }
-        new_browser_window(&previous, expected_exe).map(Some)
-    }).flatten();
+fn find_and_hide_chatgpt(owner: HWND, previous: HashSet<isize>, started: Instant, stopped: &Mutex<bool>, expected_exe: &str, ready: std::sync::mpsc::Sender<()>) {
+    let (found, by_event) = wait_for_chatgpt_window(previous, expected_exe, started + CHATGPT_WINDOW_WAIT, stopped, ready);
     let hwnd = {
         let stopped = stopped.lock().unwrap();
         if *stopped {
@@ -571,7 +642,8 @@ fn find_and_hide_chatgpt(owner: HWND, previous: HashSet<isize>, started: Instant
         let hwnd = found.unwrap_or_default();
         if found.is_some() {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            log(&format!("chatgpt: hid the preloaded window after {} ms", started.elapsed().as_millis()));
+            let how = if by_event { "as it appeared" } else { "found by scanning" };
+            log(&format!("chatgpt: hid the preloaded window after {} ms ({how})", started.elapsed().as_millis()));
         } else {
             log("chatgpt: no new browser window to hide");
         }
