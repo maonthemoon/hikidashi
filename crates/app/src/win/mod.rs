@@ -77,6 +77,30 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub use paint::Fonts;
 
 const CLASS: PCWSTR = w!("HikidashiWindow");
+
+/// 左ボタンでウィンドウをつかんで動かす(K119). 押したまま5px動いたら動かし始める
+#[derive(Clone, Copy)]
+struct WinDrag {
+    /// 押したときのマウスの位置(画面の座標)
+    from: POINT,
+    /// 押したときのウィンドウの左上
+    win: POINT,
+    /// ウィンドウを動かし始めたか
+    moving: bool,
+    /// 入力欄で押したとき: 押した位置(入力欄の座標)と, 押した直後の選択の始まりと終わり
+    edit: Option<(LPARAM, usize, usize)>,
+}
+
+/// 押したまま動いたときに, 呼んだ側がすること
+enum DragStep {
+    /// 押していない(ふつうのマウスの動き)
+    None,
+    /// 押しているが, まだ5px動いていない
+    Pending,
+    /// 今動かし始めた. 入力欄で押したなら, その情報
+    Started(Option<(LPARAM, usize, usize)>),
+    Moving,
+}
 const WM_APP_SHOW: u32 = 0x8000 + 2;
 const WM_APP_QUIT: u32 = 0x8000 + 3;
 const TIMER_GLOW: usize = 2;
@@ -207,6 +231,8 @@ pub struct App {
     press_row: Option<usize>,
     chip_pressed: bool,
     chip_hover: bool,
+    /// ウィンドウをつかんで動かしている(K119)
+    drag: Option<WinDrag>,
     mode_ring: Option<mode_ring::Ring>,
     ring_esc_held: bool,
     /// ボタンで選んだモードと, 入力欄に残した文字を別々に扱う.
@@ -1077,6 +1103,7 @@ impl App {
         self.close_mode_ring("hide");
         self.chip_pressed = false;
         self.chip_hover = false;
+        self.drag = None;
         unsafe {
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -1487,6 +1514,77 @@ impl App {
         }
         let i = ((y - y0) / rh) as usize;
         (i < n).then_some(i + off)
+    }
+
+    /// 左ボタンを押した. 書く窓ではつかまない(K119)
+    fn drag_press(&mut self, edit: Option<(LPARAM, usize, usize)>) {
+        self.drag = None;
+        if self.composing() {
+            return;
+        }
+        let mut from = POINT::default();
+        let mut rc = RECT::default();
+        unsafe {
+            if GetCursorPos(&mut from).is_err() || GetWindowRect(self.hwnd, &mut rc).is_err() {
+                return;
+            }
+        }
+        self.drag = Some(WinDrag { from, win: POINT { x: rc.left, y: rc.top }, moving: false, edit });
+    }
+
+    /// 左ボタンを押したまま動いた. 5px動いたらウィンドウを動かし始め, そのあとはマウスについていく
+    fn drag_move(&mut self, button: bool) -> DragStep {
+        let Some(mut d) = self.drag else { return DragStep::None };
+        if !button {
+            self.drag = None;
+            return DragStep::None;
+        }
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() {
+            return if d.moving { DragStep::Moving } else { DragStep::Pending };
+        }
+        let (dx, dy) = (p.x - d.from.x, p.y - d.from.y);
+        let mut step = DragStep::Moving;
+        if !d.moving {
+            let t = scale(5, self.dpi);
+            if dx.abs() < t && dy.abs() < t {
+                return DragStep::Pending;
+            }
+            d.moving = true;
+            self.drag = Some(d);
+            // 離しても行を開かない. 円弧とパスの吹き出しは閉じる
+            self.press_row = None;
+            self.chip_pressed = false;
+            self.hide_path_tip();
+            self.close_mode_ring("move");
+            unsafe {
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZEALL) {
+                    SetCursor(Some(cursor));
+                }
+            }
+            step = DragStep::Started(d.edit);
+        }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, d.win.x + dx, d.win.y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        step
+    }
+
+    /// 左ボタンを離した. ウィンドウを動かしていたらtrue
+    fn drag_release(&mut self) -> bool {
+        let Some(d) = self.drag.take() else { return false };
+        if d.moving {
+            let mut rc = RECT::default();
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut rc);
+                let _ = GetCursorPos(&mut p);
+            }
+            // 離した直後のマウスの位置で行を選ばない(動かしたあとに続けて打つため)
+            self.last_mouse = (p.x, p.y);
+            storage::log(&format!("move: the window moved to ({}, {})", rc.left, rc.top));
+        }
+        d.moving
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
@@ -3915,6 +4013,10 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 None
             }
             WM_MOUSEMOVE => {
+                // wparamの1はMK_LBUTTON(左ボタンを押している)
+                if matches!(app.drag_move(wparam.0 & 1 != 0), DragStep::Started(_) | DragStep::Moving) {
+                    return Some(LRESULT(0));
+                }
                 app.on_mouse_move(loword(lparam.0 as usize) as i16 as i32, hiword(lparam.0 as usize) as i16 as i32);
                 Some(LRESULT(0))
             }
@@ -3928,6 +4030,12 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 Some(LRESULT(0))
             }
             WM_SETCURSOR if HWND(wparam.0 as *mut _) == hwnd => {
+                if app.drag.is_some_and(|d| d.moving) {
+                    if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZEALL) } {
+                        unsafe { SetCursor(Some(cursor)) };
+                        return Some(LRESULT(1));
+                    }
+                }
                 let mut p = POINT::default();
                 unsafe {
                     if GetCursorPos(&mut p).is_ok()
@@ -3944,10 +4052,28 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             }
             WM_CAPTURECHANGED => {
                 app.chip_pressed = false;
+                // ほかのウィンドウにマウスを取られたら, 動かすのをやめる(位置はそのまま)
+                app.drag = None;
                 None
             }
-            WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                app.on_click(loword(lparam.0 as usize) as i16 as i32, hiword(lparam.0 as usize) as i16 as i32, msg == WM_LBUTTONDOWN);
+            WM_LBUTTONDOWN => {
+                // 押したまま動かすとウィンドウを動かすので, ウィンドウの外へ出てもマウスを受け取る(K119)
+                app.drag_press(None);
+                if app.drag.is_some() {
+                    unsafe { SetCapture(hwnd) };
+                }
+                app.on_click(loword(lparam.0 as usize) as i16 as i32, hiword(lparam.0 as usize) as i16 as i32, true);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                if !app.drag_release() {
+                    app.on_click(loword(lparam.0 as usize) as i16 as i32, hiword(lparam.0 as usize) as i16 as i32, false);
+                }
+                unsafe {
+                    if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 Some(LRESULT(0))
             }
             WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN if app.mode_ring.is_some() => {
@@ -4195,9 +4321,44 @@ fn edit_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: us
         WM_IME_ENDCOMPOSITION => EDIT_IME.set(false),
         WM_MOUSEMOVE => {
             with_app(|app| app.hide_path_tip());
+            // 入力欄を押したまま動かしても, ウィンドウを動かす(K119)
+            match with_app(|app| app.drag_move(wparam.0 & 1 != 0)) {
+                Some(DragStep::Started(edit)) => {
+                    unsafe {
+                        if let Some((pt, start, end)) = edit {
+                            // 文字を選ぶ操作を終わらせて(マウスも放す), 押した直後の選択に戻す
+                            DefSubclassProc(hwnd, WM_LBUTTONUP, WPARAM(0), pt);
+                            SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end as isize)));
+                        }
+                        // ここから先のマウスは本体のウィンドウで受け取る(離すまで)
+                        if let Ok(parent) = GetParent(hwnd) {
+                            SetCapture(parent);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                Some(DragStep::Moving) => return LRESULT(0),
+                _ => {}
+            }
         }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+        WM_LBUTTONDOWN => {
             with_app(|app| app.close_mode_ring("click"));
+            let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            let (mut start, mut end) = (0u32, 0u32);
+            unsafe {
+                SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&mut start as *mut _ as usize)), Some(LPARAM(&mut end as *mut _ as isize)));
+            }
+            with_app(|app| app.drag_press(Some((lparam, start as usize, end as usize))));
+            return r;
+        }
+        WM_LBUTTONUP => {
+            with_app(|app| app.drag = None);
+        }
+        WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            with_app(|app| {
+                app.drag = None;
+                app.close_mode_ring("click");
+            });
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let sys = msg == WM_SYSKEYDOWN;
@@ -4595,6 +4756,7 @@ pub fn run() {
         press_row: None,
         chip_pressed: false,
         chip_hover: false,
+        drag: None,
         mode_ring: None,
         ring_esc_held: false,
         ring_query: false,
