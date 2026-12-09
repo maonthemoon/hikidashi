@@ -91,6 +91,12 @@ struct WinDrag {
     edit: Option<(LPARAM, usize, usize)>,
 }
 
+/// 今処理しているマウスの知らせが出たときのマウスの位置(画面の座標). GetCursorPosは処理するまでに動いた先を返すので, 押した位置がずれる
+fn message_pos() -> POINT {
+    let v = unsafe { GetMessagePos() };
+    POINT { x: (v & 0xFFFF) as u16 as i16 as i32, y: ((v >> 16) & 0xFFFF) as u16 as i16 as i32 }
+}
+
 /// 押したまま動いたときに, 呼んだ側がすること
 enum DragStep {
     /// 押していない(ふつうのマウスの動き)
@@ -1522,12 +1528,10 @@ impl App {
         if self.composing() {
             return;
         }
-        let mut from = POINT::default();
+        let from = message_pos();
         let mut rc = RECT::default();
-        unsafe {
-            if GetCursorPos(&mut from).is_err() || GetWindowRect(self.hwnd, &mut rc).is_err() {
-                return;
-            }
+        if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
+            return;
         }
         self.drag = Some(WinDrag { from, win: POINT { x: rc.left, y: rc.top }, moving: false, edit });
     }
@@ -1539,10 +1543,7 @@ impl App {
             self.drag = None;
             return DragStep::None;
         }
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
-            return if d.moving { DragStep::Moving } else { DragStep::Pending };
-        }
+        let p = message_pos();
         let (dx, dy) = (p.x - d.from.x, p.y - d.from.y);
         let mut step = DragStep::Moving;
         if !d.moving {
@@ -1575,12 +1576,10 @@ impl App {
         let Some(d) = self.drag.take() else { return false };
         if d.moving {
             let mut rc = RECT::default();
-            let mut p = POINT::default();
+            let p = message_pos();
             unsafe {
                 // 離す直前の動きの知らせ(WM_MOUSEMOVE)は届かないことがあるので, 離した位置まで動かす
-                if GetCursorPos(&mut p).is_ok() {
-                    let _ = SetWindowPos(self.hwnd, None, d.win.x + p.x - d.from.x, d.win.y + p.y - d.from.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                }
+                let _ = SetWindowPos(self.hwnd, None, d.win.x + p.x - d.from.x, d.win.y + p.y - d.from.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 let _ = GetWindowRect(self.hwnd, &mut rc);
             }
             // 離した直後のマウスの位置で行を選ばない(動かしたあとに続けて打つため)
