@@ -33,7 +33,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_V};
 use windows::Win32::UI::Shell::{AssocQueryStringW, SHEmptyRecycleBinW, ShellExecuteW, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, SHERB_NOCONFIRMATION, SHERB_NOSOUND};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, MsgWaitForMultipleObjects, ShowWindowAsync, CHILDID_SELF, EVENT_OBJECT_SHOW, GA_ROOT, OBJID_WINDOW, QS_ALLINPUT,
+    EnumWindows, GetAncestor, GetForegroundWindow, MsgWaitForMultipleObjects, ShowWindowAsync, SetWindowPos, CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_ROOT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, OBJID_WINDOW, QS_ALLINPUT,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LockSetForegroundWindow,
     PeekMessageW, PostMessageW, SetForegroundWindow, ShowWindow, LSFW_LOCK, LSFW_UNLOCK, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE,
 };
@@ -512,6 +512,7 @@ fn is_hidden_window(hwnd: HWND) -> bool {
 }
 
 fn close_hidden_chatgpt(hwnd: HWND) {
+    MOVED_OFF_SCREEN.lock().unwrap().retain(|(h, _, _)| *h != hwnd.0 as isize);
     if is_hidden_window(hwnd) && unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
         log("chatgpt: closed the hidden window");
     }
@@ -519,8 +520,13 @@ fn close_hidden_chatgpt(hwnd: HWND) {
 
 /// 先読みで開いたブラウザーのウィンドウか. 前からあったもの, 見えないもの, 小さいもの, 別のexeのものは除く
 fn is_new_browser_window(hwnd: HWND, previous: &HashSet<isize>, expected_exe: &str) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && is_new_browser_frame(hwnd, previous, expected_exe) }
+}
+
+/// 先読みで開いたブラウザーのウィンドウか(見えているかは問わない. 作られた知らせのときはまだ見えていないことがある)
+fn is_new_browser_frame(hwnd: HWND, previous: &HashSet<isize>, expected_exe: &str) -> bool {
     unsafe {
-        if previous.contains(&(hwnd.0 as isize)) || !IsWindowVisible(hwnd).as_bool() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+        if previous.contains(&(hwnd.0 as isize)) || GetAncestor(hwnd, GA_ROOT) != hwnd {
             return false;
         }
         let mut rect = RECT::default();
@@ -555,25 +561,63 @@ fn new_browser_window(previous: &HashSet<isize>, expected_exe: &str) -> Option<H
     state.found
 }
 
-/// 先読みのウィンドウを待つスレッドだけが使う. フックの知らせ(`on_window_shown`)が見つけたウィンドウを置く
+/// 先読みのウィンドウを作られたときに画面の外へ動かす先(K117の続き). 出た知らせで隠すだけでは, 隠すまでの間に黒いウィンドウが見えたため
+const OFF_SCREEN: i32 = -32000;
+
+/// 画面の外へ動かした先読みのウィンドウと, 元の位置(左上). 出すときに元へ戻す
+static MOVED_OFF_SCREEN: Mutex<Vec<(isize, i32, i32)>> = Mutex::new(Vec::new());
+
+/// 画面の外へ動かした先読みのウィンドウを, 元の位置へ戻す
+fn move_back_on_screen(hwnd: HWND) {
+    let entry = {
+        let mut moved = MOVED_OFF_SCREEN.lock().unwrap();
+        let i = moved.iter().position(|(h, _, _)| *h == hwnd.0 as isize);
+        i.map(|i| moved.remove(i))
+    };
+    if let Some((_, x, y)) = entry {
+        let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        log(&format!("chatgpt: moved the preloaded window back to ({x}, {y})"));
+    }
+}
+
+/// 先読みのウィンドウを待つスレッドだけが使う. フックの知らせ(`on_window_event`)が見つけたウィンドウを置く
 struct ShowWatch {
     previous: HashSet<isize>,
     expected_exe: String,
     found: Option<HWND>,
+    /// 作られた知らせで画面の外へ動かした
+    moved: bool,
 }
 
 thread_local! {
     static SHOW_WATCH: std::cell::RefCell<Option<ShowWatch>> = const { std::cell::RefCell::new(None) };
 }
 
-/// ウィンドウが出た知らせ. 先読みのウィンドウなら, その場で隠す(2msごとに探すより早く, 画面にほとんど出さないため)
-unsafe extern "system" fn on_window_shown(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+/// ウィンドウが作られた知らせと出た知らせ. 先読みのウィンドウが作られたら, すぐ画面の外へ動かす(知らせは遅れて届き,
+/// そのときにはもう見えていることがあるので, 隠すより先に動かす. 動かすのは相手のスレッドを待つので, 隠すより確か).
+/// 出たら, その場で隠す(2msごとに探すより早く, 画面にほとんど出さないため)
+unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
         return;
     }
     SHOW_WATCH.with(|watch| {
         let Ok(mut watch) = watch.try_borrow_mut() else { return };
         let Some(watch) = watch.as_mut() else { return };
+        if event == EVENT_OBJECT_CREATE {
+            if watch.found.is_none() && !watch.moved && is_new_browser_frame(hwnd, &watch.previous, &watch.expected_exe) {
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+                    && unsafe { SetWindowPos(hwnd, None, OFF_SCREEN, OFF_SCREEN, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_ok()
+                {
+                    MOVED_OFF_SCREEN.lock().unwrap().push((hwnd.0 as isize, rect.left, rect.top));
+                    watch.moved = true;
+                }
+            }
+            return;
+        }
+        if event != EVENT_OBJECT_SHOW {
+            return;
+        }
         if watch.found.is_none() && is_new_browser_window(hwnd, &watch.previous, &watch.expected_exe) {
             // 相手のスレッドを待たない
             let _ = unsafe { ShowWindowAsync(hwnd, SW_HIDE) };
@@ -585,9 +629,10 @@ unsafe extern "system" fn on_window_shown(_: HWINEVENTHOOK, _: u32, hwnd: HWND, 
 /// 先読みのウィンドウを待つ. ウィンドウが出た知らせで見つけ, 知らせを取りこぼしたときのために2msごとに探しもする.
 /// 2つ目は, 見つけたのが知らせによるものか
 fn wait_for_chatgpt_window(previous: HashSet<isize>, expected_exe: &str, deadline: Instant, stopped: &Mutex<bool>, ready: std::sync::mpsc::Sender<()>) -> (Option<HWND>, bool) {
-    SHOW_WATCH.with(|watch| *watch.borrow_mut() = Some(ShowWatch { previous, expected_exe: expected_exe.to_owned(), found: None }));
+    SHOW_WATCH.with(|watch| *watch.borrow_mut() = Some(ShowWatch { previous, expected_exe: expected_exe.to_owned(), found: None, moved: false }));
     let hook = unsafe {
-        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_window_shown), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+        // EVENT_OBJECT_CREATE(0x8000)からEVENT_OBJECT_SHOW(0x8002)まで. 間のDESTROYは使わない
+        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     };
     if hook.is_invalid() {
         log("chatgpt: could not watch for the new window, looking for it instead");
@@ -598,7 +643,7 @@ fn wait_for_chatgpt_window(previous: HashSet<isize>, expected_exe: &str, deadlin
         if *stopped.lock().unwrap() {
             break (None, false);
         }
-        // 知らせはPeekMessageの中で`on_window_shown`に届く
+        // 知らせはPeekMessageの中で`on_window_event`に届く
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {}
         if let Some(hwnd) = found_by_event() {
@@ -643,7 +688,8 @@ fn find_and_hide_chatgpt(owner: HWND, previous: HashSet<isize>, started: Instant
         if found.is_some() {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             let how = if by_event { "as it appeared" } else { "found by scanning" };
-            log(&format!("chatgpt: hid the preloaded window after {} ms ({how})", started.elapsed().as_millis()));
+            let off = if MOVED_OFF_SCREEN.lock().unwrap().iter().any(|(h, _, _)| *h == hwnd.0 as isize) { ", moved off the screen as it was created" } else { "" };
+            log(&format!("chatgpt: hid the preloaded window after {} ms ({how}{off})", started.elapsed().as_millis()));
         } else {
             log("chatgpt: no new browser window to hide");
         }
@@ -677,6 +723,7 @@ fn show_chatgpt(owner: HWND, hwnd: HWND, text: String, auto_send: bool) {
     unlock_chatgpt_foreground();
     let state = if chatgpt_ready(hwnd) { "ready" } else { "loading" };
     let shown = Instant::now();
+    move_back_on_screen(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         set_foreground(hwnd);
