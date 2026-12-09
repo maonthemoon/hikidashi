@@ -1577,8 +1577,11 @@ impl App {
             let mut rc = RECT::default();
             let mut p = POINT::default();
             unsafe {
+                // 離す直前の動きの知らせ(WM_MOUSEMOVE)は届かないことがあるので, 離した位置まで動かす
+                if GetCursorPos(&mut p).is_ok() {
+                    let _ = SetWindowPos(self.hwnd, None, d.win.x + p.x - d.from.x, d.win.y + p.y - d.from.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
                 let _ = GetWindowRect(self.hwnd, &mut rc);
-                let _ = GetCursorPos(&mut p);
             }
             // 離した直後のマウスの位置で行を選ばない(動かしたあとに続けて打つため)
             self.last_mouse = (p.x, p.y);
