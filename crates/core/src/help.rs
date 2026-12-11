@@ -222,7 +222,7 @@ fn syntax_entries() -> impl Iterator<Item = Entry> {
 }
 
 fn key_entries(cfg: &Config) -> impl Iterator<Item = Entry> + '_ {
-    let keys: [(&str, &str, &str, &str); 11] = [
+    let keys: [(&str, &str, &str, &str); 13] = [
         (&cfg.hotkeys.selection, "Search the text selected in any app", "selection", "選択 選んだ文字"),
         (&cfg.keys.write, "Write a long question to ChatGPT", "longq", "長い質問 改行 chatgpt"),
         (&cfg.keys.chatgpt, "Ask ChatGPT even if something matches", "keys", "質問 chatgpt"),
@@ -234,6 +234,8 @@ fn key_entries(cfg: &Config) -> impl Iterator<Item = Entry> + '_ {
         ("Ctrl+S", "Save the calculation result (see snap)", "snap", "保存"),
         ("↑", "With an empty box, bring back what you typed", "keys", "履歴 前 上"),
         ("Backspace", "After \\ in a path, go up to the parent folder", "paste", "親 フォルダー 戻る"),
+        ("Alt+S", "Open the Hikidashi settings", "keys", "設定 settings"),
+        ("Alt+M", "Open this manual", "keys", "マニュアル manual"),
     ];
     keys.into_iter().filter_map(|(name, sub, id, alias)| {
         let name = name.trim();
@@ -499,20 +501,20 @@ mod tests {
     #[test]
     fn all_rows_in_display_order() {
         let rows = build(&Config::default(), "?");
-        assert_eq!(rows.len(), 68);
+        assert_eq!(rows.len(), 70);
         for (range, tag) in [
             (0..12, "keyword"),
-            (12..23, "key"),
-            (23..33, "system"),
-            (33..46, "calc"),
-            (46..68, "syntax"),
+            (12..25, "key"),
+            (25..35, "system"),
+            (35..48, "calc"),
+            (48..70, "syntax"),
         ] {
             assert!(rows[range].iter().all(|row| row.tag == tag));
         }
 
         let items = builtin::system_items();
         let mut confirm = Vec::new();
-        for (index, (row, item)) in rows[23..33].iter().zip(&items).enumerate() {
+        for (index, (row, item)) in rows[25..35].iter().zip(&items).enumerate() {
             assert_eq!(row.name, item.name);
             assert_eq!(row.sub, item.sub);
             assert_eq!(row.action, Action::Item { source: Source::System, index });
@@ -549,7 +551,7 @@ mod tests {
         assert_eq!(kind.len(), 12);
         assert!(kind.iter().all(|row| row.name.starts_with("kind:")));
         assert_eq!(names(&build(&cfg, "? ロック")), ["Lock"]);
-        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[23..33]);
+        assert_eq!(build(&cfg, "? system"), build(&cfg, "?")[25..35]);
         assert_eq!(names(&build(&cfg, "? SYSTEM ロック\tSCREEN LOC")), ["Lock"]);
 
         let missing = build(&cfg, "? zzz");
@@ -603,7 +605,7 @@ mod tests {
         let none = Catalog::new(vec![]);
         let src = HelpSources { system: &system, apps: &none, commands: &none };
         let all = rows(&cfg, &src, plugins(), "");
-        assert_eq!(names(&all[23..27]), ["jira", "MIPI", "Wiki", "Lock"]);
+        assert_eq!(names(&all[25..29]), ["jira", "MIPI", "Wiki", "Lock"]);
         let filtered = rows(&cfg, &src, plugins(), "script NOTES");
         assert_eq!(names(&filtered), ["Wiki"]);
         assert_eq!(filtered[0].action, Action::Fill("wiki ".into()));
@@ -685,6 +687,6 @@ google = " \tCtrl+Alt+Enter\t "
 "#).unwrap();
         let rows = build(&cfg, "?");
         let keys: Vec<&str> = rows.iter().filter(|row| row.tag == "key").map(|row| row.name.as_str()).collect();
-        assert_eq!(keys, ["Shift+Enter", "Ctrl+Alt+Enter", "Ctrl+Shift+Enter", "Alt+Enter", "Tab", "→", "Ctrl+S", "↑", "Backspace"]);
+        assert_eq!(keys, ["Shift+Enter", "Ctrl+Alt+Enter", "Ctrl+Shift+Enter", "Alt+Enter", "Tab", "→", "Ctrl+S", "↑", "Backspace", "Alt+S", "Alt+M"]);
     }
 }

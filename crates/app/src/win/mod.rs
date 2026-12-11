@@ -1796,6 +1796,9 @@ impl App {
         if self.capture {
             return self.capture_key(vk, ctrl, shift, alt, down(VK_LWIN) || down(VK_RWIN));
         }
+        if self.alt_shortcut(vk, ctrl, shift, alt) {
+            return true;
+        }
         match vk {
             v if v == VK_RETURN.0 => {
                 let mut mods = 0;
@@ -2191,6 +2194,9 @@ impl App {
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
         let alt = sys || down(VK_MENU);
+        if self.alt_shortcut(vk, ctrl, shift, alt) {
+            return true;
+        }
         if alt {
             return vk == VK_RETURN.0;
         }
@@ -3303,6 +3309,22 @@ impl App {
             exe: self.exe_path.clone(),
             apps,
         }
+    }
+
+    /// `Alt+S`で設定画面, `Alt+M`でマニュアルを開く(K122. Hikidashiを出しているときだけ. 書く窓でも). 窓は隠す(書きかけは残る)
+    fn alt_shortcut(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+        if !alt || ctrl || shift || !(vk == b'S' as u16 || vk == b'M' as u16) {
+            return false;
+        }
+        self.hide();
+        if vk == b'S' as u16 {
+            storage::log("key: Alt+S opens the settings");
+            self.open_settings();
+        } else {
+            storage::log("key: Alt+M opens the manual");
+            self.open_manual(None);
+        }
+        true
     }
 
     fn open_settings(&mut self) {
