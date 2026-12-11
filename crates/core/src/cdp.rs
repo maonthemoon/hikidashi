@@ -278,6 +278,10 @@ pub fn chatgpt_input_text() -> String {
 /// 送れたか(会話の行ができたか, 会話のURLになったか)
 pub const CHATGPT_SENT: &str = "location.pathname.startsWith('/c/') || document.querySelectorAll('[data-message-author-role]').length > 0";
 
+/// ChatGPTが入力欄の文を書きかけとして保存したもの(`localStorage`の`…/composerDraft/…`)を消し, 消した数を返す.
+/// 送ったあとに残ると, 次に開いたChatGPTの入力欄に前の文が戻るため(K125. ログインなしでは`oai/apps/lightweight-web/composerDraft/v1`)
+pub const CHATGPT_CLEAR_DRAFT: &str = "(() => { const ks = Object.keys(localStorage).filter(k => k.includes('composerDraft')); ks.forEach(k => localStorage.removeItem(k)); return ks.length; })()";
+
 /// 送るボタンを押す. 押せたらtrue
 pub const CHATGPT_CLICK_SEND: &str = "(() => { const b = document.querySelector('[data-testid=send-button], #composer-submit-button, button[aria-label*=Send], button[aria-label*=送信]'); if (!b || b.disabled) return false; b.click(); return true; })()";
 
@@ -391,6 +395,12 @@ mod tests {
         assert_eq!(s.eval("1+1").unwrap(), json!("got 1+1"));
         assert_eq!(s.eval("日本語").unwrap(), json!("got 日本語"));
         s.close();
+    }
+
+    #[test]
+    fn the_draft_cleaner_removes_every_composer_draft_key() {
+        assert!(CHATGPT_CLEAR_DRAFT.contains("includes('composerDraft')"));
+        assert!(CHATGPT_CLEAR_DRAFT.contains("localStorage.removeItem"));
     }
 
     #[test]

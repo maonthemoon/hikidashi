@@ -469,10 +469,12 @@ fn send_to_chatgpt(target: &ChatGptBrowser, home: &str, text: &str, auto_send: b
         tab.call("Input.dispatchKeyEvent", key("keyUp"), Duration::from_secs(5))?;
         if sent(&mut tab, Duration::from_secs(5)) {
             log(&format!("chatgpt: sent by Enter after {} ms", started.elapsed().as_millis()));
+            clear_draft(&mut tab);
             return Ok(());
         }
         if tab.eval(cdp::CHATGPT_CLICK_SEND)? == json!(true) && sent(&mut tab, Duration::from_secs(10)) {
             log(&format!("chatgpt: sent by the send button after {} ms", started.elapsed().as_millis()));
+            clear_draft(&mut tab);
             return Ok(());
         }
         Err("could not send (the question is left in the input box)".into())
@@ -557,6 +559,18 @@ fn maximize_on(tab: &mut cdp::Session, target: &ChatGptBrowser, before: &std::co
         Ok(_) => log(&format!("chatgpt: maximized the window on the display at ({}, {})", area.left, area.top)),
         Err(e) => log(&format!("chatgpt: could not maximize the window: {e}")),
     }
+}
+
+/// 送ったあと, ChatGPTが保存した書きかけを消す. 会話の画面へ移る途中でもう一度保存されることがあるので, 1秒あけてもう一度消す(K125)
+fn clear_draft(tab: &mut cdp::Session) {
+    let mut n = 0;
+    for i in 0..2 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        n += tab.eval(cdp::CHATGPT_CLEAR_DRAFT).ok().and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    log(&format!("chatgpt: cleared the saved draft ({n} keys)"));
 }
 
 fn unlock_chatgpt_foreground() {
