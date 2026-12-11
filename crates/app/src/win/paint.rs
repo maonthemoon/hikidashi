@@ -78,7 +78,7 @@ impl Drop for Fonts {
 }
 
 /// 入力欄の地の色の筆. ライトとダークで1本ずつ作って使い回す(K39)
-fn brush_bg() -> HBRUSH {
+pub fn brush_bg() -> HBRUSH {
     static LIGHT_B: OnceLock<isize> = OnceLock::new();
     static DARK_B: OnceLock<isize> = OnceLock::new();
     let b = if is_dark() { &DARK_B } else { &LIGHT_B };
