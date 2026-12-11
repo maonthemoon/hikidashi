@@ -4283,17 +4283,21 @@ fn edit_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: us
             return r;
         }
         WM_IME_SETCONTEXT => {
-            return unsafe { DefSubclassProc(hwnd, msg, wparam, ime_inline::set_context(lparam)) };
+            let changed = ime_inline::set_context(lparam);
+            ime_inline::log_once(&format!("ime: set context (active {}, {:#x} -> {:#x})", wparam.0 != 0, lparam.0 as u32, changed.0 as u32));
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, changed) };
         }
+        // 変換中の文字はHikidashiが描く. 日本語入力の小窓を出さないよう, 変換の知らせは既定の処理に渡さず,
+        // 確定した文字は自分で入れる(K123. ISC_SHOWUICOMPOSITIONWINDOWを外すだけでは小窓が出た. v0.2.41)
         WM_IME_COMPOSITION => {
-            let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            ime_inline::update(hwnd, lparam.0 as u32);
+            ime_inline::composition(hwnd, lparam.0 as u32);
             redraw_cue(hwnd);
-            return r;
+            return LRESULT(0);
         }
         WM_IME_ENDCOMPOSITION => {
             EDIT_IME.set(false);
             ime_inline::clear(hwnd);
+            return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             with_app(|app| app.hide_path_tip());
@@ -4368,6 +4372,9 @@ fn edit_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: us
         WM_IME_STARTCOMPOSITION => {
             with_app(|app| app.hide_path_tip());
             EDIT_IME.set(true);
+            ime_inline::log_once("ime: start composition (drawn by Hikidashi)");
+            redraw_cue(hwnd);
+            return LRESULT(0);
         }
         WM_CHAR | WM_SYSCHAR => {
             let c = wparam.0 as u32;

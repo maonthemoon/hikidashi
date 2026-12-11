@@ -12,9 +12,9 @@ use windows::Win32::Graphics::Gdi::{
     CreatePen, DeleteObject, GetDC, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, TextOutW, HFONT, OPAQUE, PS_SOLID, TEXTMETRICW,
 };
-use windows::Win32::UI::Controls::{EM_GETRECT, EM_GETSEL, EM_POSFROMCHAR};
+use windows::Win32::UI::Controls::{EM_GETRECT, EM_GETSEL, EM_POSFROMCHAR, EM_REPLACESEL};
 use windows::Win32::UI::Input::Ime::{
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, CANDIDATEFORM, CFS_EXCLUDE, GCS_COMPSTR, GCS_CURSORPOS,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, CANDIDATEFORM, CFS_EXCLUDE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
     ISC_SHOWUICOMPOSITIONWINDOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, HideCaret, SendMessageW, SetCaretPos, ShowCaret, WM_GETFONT};
@@ -33,29 +33,54 @@ pub fn active() -> bool {
     COMP.with(|c| !c.borrow().0.is_empty())
 }
 
-/// `WM_IME_COMPOSITION`のあと: 変換中の文字を読み, 描き直して, カーソルと候補の一覧を合わせる
-pub fn update(hwnd: HWND, flags: u32) {
-    if flags & GCS_COMPSTR.0 == 0 {
-        return;
+fn read_string(ctx: windows::Win32::UI::Input::Ime::HIMC, kind: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING) -> Vec<u16> {
+    unsafe {
+        let bytes = ImmGetCompositionStringW(ctx, kind, None, 0);
+        let mut buf = vec![0u16; (bytes.max(0) as usize) / 2];
+        if !buf.is_empty() {
+            ImmGetCompositionStringW(ctx, kind, Some(buf.as_mut_ptr().cast()), (buf.len() * 2) as u32);
+        }
+        buf
     }
-    let (text, cursor) = unsafe {
+}
+
+/// 同じ文のログは1回だけ(知らせは打つたびに来るので)
+pub fn log_once(line: &str) {
+    thread_local! {
+        static SEEN: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    }
+    if SEEN.with(|s| s.borrow_mut().insert(line.to_owned())) {
+        super::storage::log(line);
+    }
+}
+
+/// `WM_IME_COMPOSITION`: 確定した文字があれば入力欄に入れ, 変換中の文字を読み直して描き直す.
+/// 既定の処理には渡さない(渡すと日本語入力が小窓を出す)
+pub fn composition(hwnd: HWND, flags: u32) {
+    let (result, comp, cursor) = unsafe {
         let ctx = ImmGetContext(hwnd);
         if ctx.is_invalid() {
             return;
         }
-        let bytes = ImmGetCompositionStringW(ctx, GCS_COMPSTR, None, 0);
-        let mut buf = vec![0u16; (bytes.max(0) as usize) / 2];
-        if !buf.is_empty() {
-            ImmGetCompositionStringW(ctx, GCS_COMPSTR, Some(buf.as_mut_ptr().cast()), (buf.len() * 2) as u32);
-        }
-        let pos = ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0);
+        let result = if flags & GCS_RESULTSTR.0 != 0 { read_string(ctx, GCS_RESULTSTR) } else { Vec::new() };
+        let comp = if flags & GCS_COMPSTR.0 != 0 { read_string(ctx, GCS_COMPSTR) } else { Vec::new() };
+        let pos = if flags & GCS_CURSORPOS.0 != 0 { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) } else { comp.len() as i32 };
         let _ = ImmReleaseContext(hwnd, ctx);
-        let cursor = if pos >= 0 && (pos as usize) <= buf.len() { pos as usize } else { buf.len() };
-        (buf, cursor)
+        let cursor = if pos >= 0 && (pos as usize) <= comp.len() { pos as usize } else { comp.len() };
+        (result, comp, cursor)
     };
-    COMP.with(|c| *c.borrow_mut() = (text, cursor));
+    log_once(&format!("ime: composition flags {:#x}", flags & 0xFFFF));
+    COMP.with(|c| *c.borrow_mut() = (comp, cursor));
+    if !result.is_empty() {
+        let mut text = result;
+        text.push(0);
+        unsafe {
+            // 選んでいる文字を置き換える(元に戻せる)
+            SendMessageW(hwnd, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(text.as_ptr() as isize)));
+        }
+    }
     unsafe {
-        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
     }
 }
 
