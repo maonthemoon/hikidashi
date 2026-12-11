@@ -221,7 +221,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("Chrome profile", "Chromeのプロフィール"),
     ("Edge profile", "Edgeのプロフィール"),
     ("How to open ChatGPT", "ChatGPTの開き方"),
-    ("Open ChatGPT and paste the question", "ChatGPTを開いて貼る"),
+    ("Type the question into ChatGPT", "ChatGPTに入れて送る"),
     ("Send automatically", "自動で送る"),
     ("Only after checking the question is in the input box", "入力欄に入ったのを確かめてから"),
     ("Copy, then open", "コピーして開く"),

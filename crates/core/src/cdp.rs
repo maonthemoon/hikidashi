@@ -6,19 +6,41 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
-/// `http://127.0.0.1:{port}{path}`を取ってJSONにする(`/json/version`, `/json`)
+/// `http://127.0.0.1:{port}{path}`を取ってJSONにする(`/json/version`, `/json`).
+/// ブラウザーは`Connection: close`でもつながりを閉じないことがあるので, `Content-Length`の分だけ読む
 pub fn http_json(port: u16, path: &str, timeout: Duration) -> Result<Value, String> {
     let mut s = connect(port, timeout)?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut body = Vec::new();
-    s.read_to_end(&mut body).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&body);
-    let (head, rest) = text.split_once("\r\n\r\n").ok_or("no HTTP body")?;
-    if !head.starts_with("HTTP/1.1 200") {
-        return Err(head.lines().next().unwrap_or("").to_owned());
+    let mut r = BufReader::new(s);
+    let mut status = String::new();
+    r.read_line(&mut status).map_err(|e| e.to_string())?;
+    if !status.starts_with("HTTP/1.1 200") {
+        return Err(status.trim().to_owned());
     }
-    serde_json::from_str(rest).map_err(|e| e.to_string())
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let mut body = Vec::new();
+    match length {
+        Some(n) => {
+            body.resize(n, 0);
+            r.read_exact(&mut body).map_err(|e| e.to_string())?;
+        }
+        None => {
+            r.read_to_end(&mut body).map_err(|e| e.to_string())?;
+        }
+    }
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
 }
 
 fn connect(port: u16, timeout: Duration) -> Result<TcpStream, String> {
@@ -334,6 +356,32 @@ mod tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn http_json_reads_the_body_by_content_length_without_waiting_for_close() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = "[{\"type\":\"page\",\"url\":\"https://chatgpt.com/\"}]";
+            write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            // つながりは閉じずに待つ
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let t = Instant::now();
+        let v = http_json(port, "/json", Duration::from_secs(3)).unwrap();
+        assert_eq!(v[0]["url"], "https://chatgpt.com/");
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
