@@ -326,34 +326,6 @@ unsafe fn replace_text_open(text: Option<&str>) -> bool {
     })
 }
 
-/// クリップボードを開いたまま, 今の文字を控えて貼り付ける質問に替える
-pub fn set_text_for_paste(hwnd: HWND, text: &str) -> Result<(Option<String>, u32), String> {
-    if !open(hwnd) {
-        return Err("clipboard in use".into());
-    }
-    unsafe {
-        let previous = text_open(usize::MAX).and_then(Result::ok);
-        let ok = replace_text_open(Some(text));
-        let _ = CloseClipboard();
-        ok.then(|| (previous, sequence())).ok_or_else(|| "could not write to the clipboard".into())
-    }
-}
-
-/// 貼り付けの間に他のアプリが書き換えていなければ, 控えた文字か空の状態に戻す
-pub fn restore_text_after_paste(hwnd: HWND, previous: Option<&str>, text: &str, written: u32) {
-    if open(hwnd) {
-        unsafe {
-            let ours = sequence() == written && text_open(usize::MAX).and_then(Result::ok).as_deref() == Some(text);
-            if ours && !replace_text_open(previous) {
-                super::storage::log("chatgpt: could not restore the clipboard");
-            }
-            let _ = CloseClipboard();
-        }
-    } else {
-        super::storage::log("chatgpt: could not restore the clipboard");
-    }
-}
-
 /// `DROPFILES`(20バイト)と, 0で区切って2つの0で終わるUTF-16のパスの並び
 fn drop_files(paths: &[String]) -> Vec<u8> {
     let mut b: Vec<u8> = Vec::new();

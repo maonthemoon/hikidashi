@@ -26,6 +26,7 @@ pub mod hotkey;
 pub mod openwith;
 pub mod markdown;
 pub mod compose;
+pub mod cdp;
 pub mod chatgpt;
 pub mod favicon;
 pub mod clip;

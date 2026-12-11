@@ -11,7 +11,7 @@ use windows::Win32::System::Registry::{RegCloseKey, RegDeleteValueW, RegOpenKeyE
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetOpenStatus};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
-use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, IDI_APPLICATION};
 
 pub const WM_APP_TRAY: u32 = 0x8000 + 1;
@@ -57,6 +57,24 @@ pub fn tray_modify_tip(hwnd: HWND, tip: &str) -> bool {
 pub fn tray_remove(hwnd: HWND) {
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
+    }
+}
+
+/// トレイのアイコンから吹き出しの通知を出す(ChatGPTに送れなかったときなど. K121)
+pub fn tray_balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut d = tray_data(hwnd);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_WARNING;
+    let n = d.szInfoTitle.len() - 1;
+    for (slot, unit) in d.szInfoTitle[..n].iter_mut().zip(title.encode_utf16()) {
+        *slot = unit;
+    }
+    let n = d.szInfo.len() - 1;
+    for (slot, unit) in d.szInfo[..n].iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
     }
 }
 

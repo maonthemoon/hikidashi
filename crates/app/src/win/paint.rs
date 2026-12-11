@@ -608,7 +608,7 @@ fn paint_compose(hdc: HDC, app: &App, w: i32, h: i32) {
     let top = h - s(STATUS_H, d);
     fill(hdc, &RECT { left: 0, top, right: w, bottom: h }, pal().bg_subtle);
     let text = app.compose.as_ref().map(|c| c.text()).unwrap_or_default();
-    let count = hikidashi_core::compose::status_text(&text, &app.config.chatgpt, app.chatgpt_preload.available);
+    let count = hikidashi_core::compose::status_text(&text);
     let cw = text_width(hdc, app.fonts.sub, &count);
     let pad = s(PAD_X, d);
     let mut crc = RECT { left: (w - pad - cw).max(pad), top, right: w - pad, bottom: h };

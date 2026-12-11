@@ -1,41 +1,33 @@
 //! 開く, コピー, kill などの実際の操作.
 
-use super::{clipboard, dark, selection, winlist};
+use super::{clipboard, winlist};
 use super::storage::{env, expand, log};
 use super::util::{wide, WStr};
 use hikidashi_core::builtin::SysAction;
-use hikidashi_core::chatgpt::{can_preload, input_matches_question, is_preload_window, normalize_input, question_url};
+use hikidashi_core::cdp;
+use hikidashi_core::chatgpt::input_matches_question;
+use hikidashi_core::cdp::{json, Value};
 use hikidashi_core::config::{Config, OpenWith};
 use hikidashi_core::kill::{explorer_can_start, explorer_folder_pids, explorer_taskbar_returned, ExplorerAction};
 use hikidashi_core::manual;
 use hikidashi_core::openwith::{self, Target, ToolKind};
 use hikidashi_core::router::url_encode;
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::{ffi::OsStringExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows::core::{w, BOOL, HRESULT, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND, LPARAM, RECT, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM, S_FALSE, S_OK};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::core::{w, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM, S_FALSE, S_OK};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{
-    SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK, CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_V};
 use windows::Win32::UI::Shell::{AssocQueryStringW, SHEmptyRecycleBinW, ShellExecuteW, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, SHERB_NOCONFIRMATION, SHERB_NOSOUND};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, MsgWaitForMultipleObjects, ShowWindowAsync, SetWindowPos, CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_ROOT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, OBJID_WINDOW, QS_ALLINPUT,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LockSetForegroundWindow,
-    PeekMessageW, PostMessageW, SetForegroundWindow, ShowWindow, LSFW_LOCK, LSFW_UNLOCK, MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE,
+    IsIconic, LockSetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, LSFW_LOCK, LSFW_UNLOCK, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -304,577 +296,187 @@ pub fn open_url_with(url: &str, cfg: &Config, browser: Option<Browser>) -> Resul
     shell("open", url, "", "", false)
 }
 
-/// 先読みを使わないときは, 質問を入れたURL, または質問をコピーしてChatGPTを開く(K105)
-fn open_chatgpt(hwnd: HWND, q: &str, cfg: &Config) -> Result<(), String> {
-    let n = q.chars().count();
-    let clipboard_mode = cfg.chatgpt.mode == "clipboard";
-    if !clipboard_mode {
-        if let Some(url) = question_url(&cfg.chatgpt.url, q) {
-            open_url(&url, cfg)?;
-            log(&format!("chatgpt: opened with ?q= ({n} chars)"));
-            return Ok(());
+/// ChatGPTに聞く(K121). `mode = "clipboard"`か, ChromeもEdgeも見つからなければ, 質問をコピーしてChatGPTを開く(K105).
+/// それ以外は, ChatGPT専用のプロフィールのブラウザーを起動し(動いていれば新しいウィンドウ), 操作の窓口(CDP)で質問を入れて送る.
+/// 送るのは裏のスレッドで行い, すぐ戻る(待っている間にほかの操作をしてよい)
+pub fn ask_chatgpt(owner: HWND, q: &str, cfg: &Config) -> Result<(), String> {
+    if cfg.chatgpt.mode == "clipboard" {
+        return copy_and_open_chatgpt(owner, q, cfg);
+    }
+    let Some(target) = ChatGptBrowser::from_config(cfg) else {
+        log("chatgpt: neither Chrome nor Edge was found, copied the question instead");
+        return copy_and_open_chatgpt(owner, q, cfg);
+    };
+    let text = q.to_owned();
+    let auto_send = cfg.chatgpt.auto_send;
+    let home = cfg.chatgpt.home.clone();
+    let owner = owner.0 as isize;
+    // 起動したブラウザーのウィンドウは出すが, 前には出さない(使っているアプリの邪魔をしない. K121の1)
+    CHATGPT_FOREGROUND_LOCKED.store(true, Ordering::SeqCst);
+    let _ = unsafe { LockSetForegroundWindow(LSFW_LOCK) };
+    std::thread::spawn(move || {
+        let owner = HWND(owner as *mut _);
+        let started = Instant::now();
+        let result = send_to_chatgpt(&target, &home, &text, auto_send, started);
+        unlock_chatgpt_foreground();
+        if let Err(why) = result {
+            let n = text.chars().count();
+            match clipboard::set_text(owner, &text.replace("\r\n", "\n").replace('\n', "\r\n")) {
+                Ok(()) => log(&format!("chatgpt: could not send ({why}), the question ({n} chars) is on the clipboard")),
+                Err(e) => log(&format!("chatgpt: could not send ({why}), could not copy the question: {e}")),
+            }
+            super::system::tray_balloon(owner, "Could not send to ChatGPT", &format!("{why}. The question is on the clipboard."));
         }
-    }
-
-    super::clipboard::set_text(hwnd, &q.replace('\n', "\r\n"))?;
-    open_url(&cfg.chatgpt.home, cfg)?;
-    if clipboard_mode {
-        log(&format!("chatgpt: copied and opened ChatGPT ({n} chars)"));
-    } else {
-        log(&format!("chatgpt: too long for ?q= ({n} chars), copied and opened ChatGPT"));
-    }
+    });
     Ok(())
 }
 
-pub const WM_APP_CHATGPT_PRELOAD: u32 = 0x8000 + 8;
-const CHATGPT_WINDOW_WAIT: Duration = Duration::from_secs(10);
-const CHATGPT_TITLE_WAIT: Duration = Duration::from_secs(20);
-static CHATGPT_CLIPBOARD: Mutex<()> = Mutex::new(());
+/// 質問をコピーしてChatGPTを開く(送るのは使う人. K105)
+fn copy_and_open_chatgpt(hwnd: HWND, q: &str, cfg: &Config) -> Result<(), String> {
+    let n = q.chars().count();
+    clipboard::set_text(hwnd, &q.replace("\r\n", "\n").replace('\n', "\r\n"))?;
+    open_url(&cfg.chatgpt.home, cfg)?;
+    log(&format!("chatgpt: copied and opened ChatGPT ({n} chars)"));
+    Ok(())
+}
 
-#[derive(PartialEq, Eq)]
-struct ChatGptTarget {
+/// ChatGPT専用のブラウザー. 既定(設定)のブラウザーがChromeならChrome, EdgeならEdge, それ以外はEdge(K121)
+struct ChatGptBrowser {
+    browser: Browser,
     exe: PathBuf,
-    exe_name: String,
-    profile: String,
-    home: String,
+    /// 専用のプロフィール(`%LOCALAPPDATA%\Hikidashi\ChatGPT\Chrome`など). ログインはここに残る
+    dir: PathBuf,
 }
 
-impl ChatGptTarget {
+impl ChatGptBrowser {
     fn from_config(cfg: &Config) -> Option<Self> {
-        let browser = chosen_browser(cfg)?;
-        let exe = browser.exe(cfg);
-        if !can_preload(&cfg.chatgpt.mode, Some(browser.key()), exe.is_some()) {
+        let first = chosen_browser(cfg).unwrap_or(Browser::Edge);
+        let (browser, exe) = [first, Browser::Edge, Browser::Chrome].into_iter().find_map(|b| b.exe(cfg).map(|e| (b, e)))?;
+        let dir = PathBuf::from(env("LOCALAPPDATA")).join("Hikidashi").join("ChatGPT").join(browser.label());
+        Some(Self { browser, exe, dir })
+    }
+
+    fn port_file(&self) -> PathBuf {
+        self.dir.join("hikidashi-port.txt")
+    }
+
+    /// 前に起動した専用のブラウザーが動いていれば, その窓口の番号
+    fn running_port(&self) -> Option<u16> {
+        let port: u16 = std::fs::read_to_string(self.port_file()).ok()?.trim().parse().ok()?;
+        cdp::http_json(port, "/json/version", Duration::from_millis(500)).ok().map(|_| port)
+    }
+}
+
+const CHATGPT_START_WAIT: Duration = Duration::from_secs(20);
+const CHATGPT_INPUT_WAIT: Duration = Duration::from_secs(30);
+
+/// 空いている番号(すぐ閉じてブラウザーに渡す)
+fn free_port() -> Result<u16, String> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    l.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+fn poll_until<T>(deadline: Instant, interval_ms: u64, mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(value) = read() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
             return None;
         }
-        let exe = exe?;
-        let exe_name = exe.file_name()?.to_string_lossy().into_owned();
-        Some(Self { exe, exe_name, profile: browser.profile(cfg).into(), home: cfg.chatgpt.home.clone() })
-    }
-
-    fn start(&self, owner: HWND) -> Option<Arc<Mutex<bool>>> {
-        let mut previous = HashSet::<isize>::new();
-        unsafe extern "system" fn remember(hwnd: HWND, data: LPARAM) -> BOOL {
-            (&mut *(data.0 as *mut HashSet<isize>)).insert(hwnd.0 as isize);
-            true.into()
-        }
-        unsafe {
-            EnumWindows(Some(remember), LPARAM(&mut previous as *mut _ as isize)).ok()?;
-            CHATGPT_FOREGROUND_LOCKED.store(true, Ordering::SeqCst);
-            let _ = LockSetForegroundWindow(LSFW_LOCK);
-        }
-        let mut cmd = std::process::Command::new(&self.exe);
-        cmd.arg("--new-window");
-        if !self.profile.is_empty() {
-            cmd.arg(format!("--profile-directory={}", self.profile));
-        }
-        let started = Instant::now();
-        log("chatgpt: preloading in a hidden window");
-        let stopped = Arc::new(Mutex::new(false));
-        let worker_stopped = Arc::clone(&stopped);
-        let owner = owner.0 as isize;
-        let exe_name = self.exe_name.to_ascii_lowercase();
-        // ウィンドウが出た知らせを取りこぼさないよう, フックを付け終えてからブラウザーを起動する
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || find_and_hide_chatgpt(HWND(owner as *mut _), previous, started, &worker_stopped, &exe_name, ready_tx));
-        let _ = ready_rx.recv_timeout(Duration::from_millis(500));
-        if cmd.arg(&self.home).creation_flags(CREATE_NO_WINDOW).spawn().is_err() {
-            *stopped.lock().unwrap() = true;
-            unlock_chatgpt_foreground();
-            log("chatgpt: no new browser window to hide");
-            return None;
-        }
-        Some(stopped)
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(interval_ms)));
     }
 }
 
-struct ChatGptQuestion {
-    text: String,
-    config: Config,
-}
-
-struct ChatGptLoading {
-    target: ChatGptTarget,
-    question: Option<ChatGptQuestion>,
-    /// 終了のとき, ウィンドウを隠してメッセージを送る処理の途中なら待ち合わせる
-    stopped: Arc<Mutex<bool>>,
-}
-
-/// 隠したブラウザーのウィンドウはUIのスレッドで持ち, 一度でも出したら手放す
-#[derive(Default)]
-pub struct ChatGptPreload {
-    hidden: Option<(ChatGptTarget, HWND)>,
-    loading: Option<ChatGptLoading>,
-    pub available: bool,
-}
-
-impl ChatGptPreload {
-    pub fn start(&mut self, owner: HWND, cfg: &Config) {
-        let target = ChatGptTarget::from_config(cfg);
-        self.available = target.is_some();
-        self.discard_old_window(target.as_ref());
-        let Some(target) = target else { return };
-        if self.hidden.is_some() {
-            log("chatgpt: reusing the hidden window");
-        } else if self.loading.is_some() {
-            log("chatgpt: reusing the hidden window");
-        } else {
-            self.start_window(owner, target);
-        }
+/// ChatGPTのタブの窓口(`ws://…/devtools/page/…`)を用意する. 動いていなければ起動し, 動いていれば新しいウィンドウを開く(K121の2)
+fn open_chatgpt_page(target: &ChatGptBrowser, home: &str, started: Instant) -> Result<(u16, String), String> {
+    let s = Duration::from_secs(5);
+    if let Some(port) = target.running_port() {
+        let version = cdp::http_json(port, "/json/version", s)?;
+        let ws = version.get("webSocketDebuggerUrl").and_then(Value::as_str).ok_or("no browser endpoint")?;
+        let mut browser = cdp::Session::connect(port, ws, s)?;
+        let r = browser.call("Target.createTarget", json!({ "url": home, "newWindow": true, "background": true }), s)?;
+        browser.close();
+        let id = r.get("targetId").and_then(Value::as_str).ok_or("no target id")?;
+        log(&format!("chatgpt: opened a new window in the ChatGPT browser ({}, port {port})", target.browser.label()));
+        return Ok((port, format!("ws://127.0.0.1:{port}/devtools/page/{id}")));
     }
+    std::fs::create_dir_all(&target.dir).map_err(|e| e.to_string())?;
+    let port = free_port()?;
+    std::fs::write(target.port_file(), port.to_string()).map_err(|e| e.to_string())?;
+    std::process::Command::new(&target.exe)
+        .arg(format!("--remote-debugging-port={port}"))
+        .arg(format!("--user-data-dir={}", target.dir.display()))
+        .args(["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble"])
+        .arg(home)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", target.browser.label()))?;
+    log(&format!("chatgpt: started the ChatGPT browser ({}, port {port})", target.browser.label()));
+    let host = home.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("chatgpt.com").to_owned();
+    let page = poll_until(started + CHATGPT_START_WAIT, 100, || {
+        let list = cdp::http_json(port, "/json", Duration::from_millis(800)).ok()?;
+        list.as_array()?.iter().find_map(|t| {
+            let page = t.get("type").and_then(Value::as_str) == Some("page");
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            (page && url.contains(&host)).then(|| t.get("webSocketDebuggerUrl").and_then(Value::as_str).map(str::to_owned)).flatten()
+        })
+    })
+    .ok_or("the ChatGPT browser did not open the page")?;
+    Ok((port, page))
+}
 
-    pub fn ask_chatgpt(&mut self, owner: HWND, q: &str, cfg: &Config) -> Result<(), String> {
-        let target = ChatGptTarget::from_config(cfg);
-        self.discard_old_window(target.as_ref());
-        let Some(target) = target else { return open_chatgpt(owner, q, cfg) };
-
-        if let Some((_, hwnd)) = self.hidden.take() {
-            show_chatgpt(owner, hwnd, q.to_owned(), cfg.chatgpt.auto_send);
+/// 専用のブラウザーのChatGPTのタブに質問を入れて送る. 送れたことを会話の行で確かめる
+fn send_to_chatgpt(target: &ChatGptBrowser, home: &str, text: &str, auto_send: bool, started: Instant) -> Result<(), String> {
+    let (port, page) = open_chatgpt_page(target, home, started)?;
+    // ウィンドウが出たら, ほかのアプリが前に出られるように戻す(ログインの待ちなどで長く止めない)
+    std::thread::sleep(Duration::from_millis(300));
+    unlock_chatgpt_foreground();
+    let mut tab = cdp::Session::connect(port, &page, Duration::from_secs(5))?;
+    let result = (|| {
+        let ready = poll_until(Instant::now() + CHATGPT_INPUT_WAIT, 100, || tab.eval(&cdp::chatgpt_input_ready()).ok().filter(|v| v == &json!(true)));
+        if ready.is_none() {
+            return Err("the input box did not appear (log in to ChatGPT in that window)".to_owned());
+        }
+        log(&format!("chatgpt: the input box is ready after {} ms", started.elapsed().as_millis()));
+        if tab.eval(&cdp::chatgpt_focus_input())? != json!(true) {
+            return Err("could not focus the input box".into());
+        }
+        tab.call("Input.insertText", json!({ "text": text.replace("\r\n", "\n") }), Duration::from_secs(10))?;
+        let n = text.chars().count();
+        let typed = poll_until(Instant::now() + Duration::from_secs(2), 50, || {
+            let v = tab.eval(&cdp::chatgpt_input_text()).ok()?;
+            v.as_str().filter(|actual| input_matches_question(actual, text)).map(|_| ())
+        });
+        if typed.is_none() {
+            return Err(format!("the input box does not have the question ({n} chars)"));
+        }
+        log(&format!("chatgpt: the input box has the question ({n} chars)"));
+        if !auto_send {
+            log("chatgpt: put the question only (auto_send is off)");
             return Ok(());
         }
-        if self.loading.is_none() {
-            self.start_window(owner, target);
-        } else if self.loading.as_ref().is_some_and(|loading| loading.target != target) {
-            // 設定を変える前に開いたプロフィールには質問を貼らない
-            return chatgpt_without_preload(owner, q, cfg);
+        let sent = |tab: &mut cdp::Session, wait: Duration| poll_until(Instant::now() + wait, 100, || tab.eval(cdp::CHATGPT_SENT).ok().filter(|v| v == &json!(true))).is_some();
+        let key = |kind: &str| json!({ "type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": if kind == "keyDown" { "\r" } else { "" } });
+        tab.call("Input.dispatchKeyEvent", key("keyDown"), Duration::from_secs(5))?;
+        tab.call("Input.dispatchKeyEvent", key("keyUp"), Duration::from_secs(5))?;
+        if sent(&mut tab, Duration::from_secs(5)) {
+            log(&format!("chatgpt: sent by Enter after {} ms", started.elapsed().as_millis()));
+            return Ok(());
         }
-        if let Some(loading) = &mut self.loading {
-            if loading.question.is_some() {
-                return Err("A ChatGPT question is already opening".into());
-            }
-            loading.question = Some(ChatGptQuestion { text: q.to_owned(), config: cfg.clone() });
-            Ok(())
-        } else {
-            chatgpt_without_preload(owner, q, cfg)
+        if tab.eval(cdp::CHATGPT_CLICK_SEND)? == json!(true) && sent(&mut tab, Duration::from_secs(10)) {
+            log(&format!("chatgpt: sent by the send button after {} ms", started.elapsed().as_millis()));
+            return Ok(());
         }
-    }
-
-    fn discard_old_window(&mut self, target: Option<&ChatGptTarget>) {
-        if let Some((stored, hwnd)) = &self.hidden {
-            if !is_hidden_window(*hwnd) || Some(stored) != target {
-                close_hidden_chatgpt(*hwnd);
-                self.hidden = None;
-            }
-        }
-    }
-
-    fn start_window(&mut self, owner: HWND, target: ChatGptTarget) {
-        if let Some(stopped) = target.start(owner) {
-            self.loading = Some(ChatGptLoading { target, question: None, stopped });
-        }
-    }
-
-    pub fn on_window(&mut self, owner: HWND, hwnd: HWND) {
-        let Some(loading) = self.loading.take() else { return };
-        match (is_hidden_window(hwnd), loading.question) {
-            (true, Some(q)) => show_chatgpt(owner, hwnd, q.text, q.config.chatgpt.auto_send),
-            (true, None) => self.hidden = Some((loading.target, hwnd)),
-            (false, Some(q)) => {
-                if let Err(e) = chatgpt_without_preload(owner, &q.text, &q.config) {
-                    log(&format!("error: {e}"));
-                }
-            }
-            (false, None) => {}
-        }
-    }
-
-    pub fn close(&mut self, owner: HWND, delivered: Option<HWND>) {
-        if let Some((_, hwnd)) = self.hidden.take() {
-            close_hidden_chatgpt(hwnd);
-        }
-        if let Some(loading) = self.loading.take() {
-            *loading.stopped.lock().unwrap() = true;
-            // ワーカーが隠した直後に終了した場合も, 届いたハンドルで閉じる
-            if let Some(hwnd) = delivered {
-                close_hidden_chatgpt(hwnd);
-            } else {
-                let mut msg = MSG::default();
-                if unsafe { PeekMessageW(&mut msg, Some(owner), WM_APP_CHATGPT_PRELOAD, WM_APP_CHATGPT_PRELOAD, PM_REMOVE) }.as_bool() {
-                    close_hidden_chatgpt(HWND(msg.wParam.0 as *mut _));
-                }
-            }
-            unlock_chatgpt_foreground();
-        }
-    }
-}
-
-fn chatgpt_without_preload(owner: HWND, q: &str, cfg: &Config) -> Result<(), String> {
-    log("chatgpt: no preloaded window, opened with ?q= instead");
-    open_chatgpt(owner, q, cfg)
+        Err("could not send (the question is left in the input box)".into())
+    })();
+    tab.close();
+    result
 }
 
 fn unlock_chatgpt_foreground() {
     CHATGPT_FOREGROUND_LOCKED.store(false, Ordering::SeqCst);
     let _ = unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
-}
-
-fn is_hidden_window(hwnd: HWND) -> bool {
-    unsafe { IsWindow(Some(hwnd)).as_bool() && !IsWindowVisible(hwnd).as_bool() }
-}
-
-fn close_hidden_chatgpt(hwnd: HWND) {
-    MOVED_OFF_SCREEN.lock().unwrap().retain(|(h, _, _)| *h != hwnd.0 as isize);
-    if is_hidden_window(hwnd) && unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
-        log("chatgpt: closed the hidden window");
-    }
-}
-
-/// 先読みで開いたブラウザーのウィンドウか. 前からあったもの, 見えないもの, 小さいもの, 別のexeのものは除く
-fn is_new_browser_window(hwnd: HWND, previous: &HashSet<isize>, expected_exe: &str) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && is_new_browser_frame(hwnd, previous, expected_exe) }
-}
-
-/// 先読みで開いたブラウザーのウィンドウか(見えているかは問わない. 作られた知らせのときはまだ見えていないことがある)
-fn is_new_browser_frame(hwnd: HWND, previous: &HashSet<isize>, expected_exe: &str) -> bool {
-    unsafe {
-        if previous.contains(&(hwnd.0 as isize)) || GetAncestor(hwnd, GA_ROOT) != hwnd {
-            return false;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err()
-            || !is_preload_window(&dark::class_name(hwnd), rect.right - rect.left, rect.bottom - rect.top)
-        {
-            return false;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let exe = winlist::process_path(pid);
-        Path::new(&exe).file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(expected_exe))
-    }
-}
-
-fn new_browser_window(previous: &HashSet<isize>, expected_exe: &str) -> Option<HWND> {
-    struct Scan<'a> {
-        previous: &'a HashSet<isize>,
-        expected_exe: &'a str,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn scan(hwnd: HWND, data: LPARAM) -> BOOL {
-        let state = &mut *(data.0 as *mut Scan<'_>);
-        if is_new_browser_window(hwnd, state.previous, state.expected_exe) {
-            state.found = Some(hwnd);
-            return false.into();
-        }
-        true.into()
-    }
-    let mut state = Scan { previous, expected_exe, found: None };
-    let _ = unsafe { EnumWindows(Some(scan), LPARAM(&mut state as *mut _ as isize)) };
-    state.found
-}
-
-/// 先読みのウィンドウを作られたときに画面の外へ動かす先(K117の続き). 出た知らせで隠すだけでは, 隠すまでの間に黒いウィンドウが見えたため
-const OFF_SCREEN: i32 = -32000;
-
-/// 画面の外へ動かした先読みのウィンドウと, 元の位置(左上). 出すときに元へ戻す
-static MOVED_OFF_SCREEN: Mutex<Vec<(isize, i32, i32)>> = Mutex::new(Vec::new());
-
-/// 画面の外へ動かした先読みのウィンドウを, 元の位置へ戻す
-fn move_back_on_screen(hwnd: HWND) {
-    let entry = {
-        let mut moved = MOVED_OFF_SCREEN.lock().unwrap();
-        let i = moved.iter().position(|(h, _, _)| *h == hwnd.0 as isize);
-        i.map(|i| moved.remove(i))
-    };
-    if let Some((_, x, y)) = entry {
-        let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
-        log(&format!("chatgpt: moved the preloaded window back to ({x}, {y})"));
-    }
-}
-
-/// 先読みのウィンドウを待つスレッドだけが使う. フックの知らせ(`on_window_event`)が見つけたウィンドウを置く
-struct ShowWatch {
-    previous: HashSet<isize>,
-    expected_exe: String,
-    found: Option<HWND>,
-    /// 作られた知らせで画面の外へ動かした
-    moved: bool,
-}
-
-thread_local! {
-    static SHOW_WATCH: std::cell::RefCell<Option<ShowWatch>> = const { std::cell::RefCell::new(None) };
-}
-
-/// ウィンドウが作られた知らせと出た知らせ. 先読みのウィンドウが作られたら, すぐ画面の外へ動かす(知らせは遅れて届き,
-/// そのときにはもう見えていることがあるので, 隠すより先に動かす. 動かすのは相手のスレッドを待つので, 隠すより確か).
-/// 出たら, その場で隠す(2msごとに探すより早く, 画面にほとんど出さないため)
-unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
-    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
-        return;
-    }
-    SHOW_WATCH.with(|watch| {
-        let Ok(mut watch) = watch.try_borrow_mut() else { return };
-        let Some(watch) = watch.as_mut() else { return };
-        if event == EVENT_OBJECT_CREATE {
-            if watch.found.is_none() && !watch.moved && is_new_browser_frame(hwnd, &watch.previous, &watch.expected_exe) {
-                let mut rect = RECT::default();
-                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
-                    && unsafe { SetWindowPos(hwnd, None, OFF_SCREEN, OFF_SCREEN, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_ok()
-                {
-                    MOVED_OFF_SCREEN.lock().unwrap().push((hwnd.0 as isize, rect.left, rect.top));
-                    watch.moved = true;
-                }
-            }
-            return;
-        }
-        if event != EVENT_OBJECT_SHOW {
-            return;
-        }
-        if watch.found.is_none() && is_new_browser_window(hwnd, &watch.previous, &watch.expected_exe) {
-            // 相手のスレッドを待たない
-            let _ = unsafe { ShowWindowAsync(hwnd, SW_HIDE) };
-            watch.found = Some(hwnd);
-        }
-    });
-}
-
-/// 先読みのウィンドウを待つ. ウィンドウが出た知らせで見つけ, 知らせを取りこぼしたときのために2msごとに探しもする.
-/// 2つ目は, 見つけたのが知らせによるものか
-fn wait_for_chatgpt_window(previous: HashSet<isize>, expected_exe: &str, deadline: Instant, stopped: &Mutex<bool>, ready: std::sync::mpsc::Sender<()>) -> (Option<HWND>, bool) {
-    SHOW_WATCH.with(|watch| *watch.borrow_mut() = Some(ShowWatch { previous, expected_exe: expected_exe.to_owned(), found: None, moved: false }));
-    let hook = unsafe {
-        // EVENT_OBJECT_CREATE(0x8000)からEVENT_OBJECT_SHOW(0x8002)まで. 間のDESTROYは使わない
-        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
-    };
-    if hook.is_invalid() {
-        log("chatgpt: could not watch for the new window, looking for it instead");
-    }
-    let _ = ready.send(());
-    let found_by_event = || SHOW_WATCH.with(|watch| watch.borrow().as_ref().and_then(|watch| watch.found));
-    let result = loop {
-        if *stopped.lock().unwrap() {
-            break (None, false);
-        }
-        // 知らせはPeekMessageの中で`on_window_event`に届く
-        let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {}
-        if let Some(hwnd) = found_by_event() {
-            break (Some(hwnd), true);
-        }
-        let scanned = SHOW_WATCH.with(|watch| watch.borrow().as_ref().and_then(|watch| new_browser_window(&watch.previous, &watch.expected_exe)));
-        if let Some(hwnd) = scanned {
-            break (Some(hwnd), false);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            break (None, false);
-        }
-        let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(2)).as_millis().max(1) as u32;
-        let _ = unsafe { MsgWaitForMultipleObjects(None, false, wait, QS_ALLINPUT) };
-    };
-    if !hook.is_invalid() {
-        let _ = unsafe { UnhookWinEvent(hook) };
-    }
-    SHOW_WATCH.with(|watch| watch.borrow_mut().take());
-    result
-}
-
-fn poll_until<T>(deadline: Instant, interval_ms: u64, mut read: impl FnMut() -> Option<T>) -> Option<T> {
-    while Instant::now() < deadline {
-        if let Some(value) = read() {
-            return Some(value);
-        }
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(interval_ms)));
-    }
-    None
-}
-
-fn find_and_hide_chatgpt(owner: HWND, previous: HashSet<isize>, started: Instant, stopped: &Mutex<bool>, expected_exe: &str, ready: std::sync::mpsc::Sender<()>) {
-    let (found, by_event) = wait_for_chatgpt_window(previous, expected_exe, started + CHATGPT_WINDOW_WAIT, stopped, ready);
-    let hwnd = {
-        let stopped = stopped.lock().unwrap();
-        if *stopped {
-            return;
-        }
-        let hwnd = found.unwrap_or_default();
-        if found.is_some() {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            let how = if by_event { "as it appeared" } else { "found by scanning" };
-            let off = if MOVED_OFF_SCREEN.lock().unwrap().iter().any(|(h, _, _)| *h == hwnd.0 as isize) { ", moved off the screen as it was created" } else { "" };
-            log(&format!("chatgpt: hid the preloaded window after {} ms ({how}{off})", started.elapsed().as_millis()));
-        } else {
-            log("chatgpt: no new browser window to hide");
-        }
-        unlock_chatgpt_foreground();
-        if unsafe { PostMessageW(Some(owner), WM_APP_CHATGPT_PRELOAD, WPARAM(hwnd.0 as usize), LPARAM(0)) }.is_err() {
-            close_hidden_chatgpt(hwnd);
-            return;
-        }
-        hwnd
-    };
-    if found.is_some() && wait_for_chatgpt_title(hwnd, Instant::now() + CHATGPT_TITLE_WAIT) {
-        log(&format!("chatgpt: the hidden window is ready after {} ms", started.elapsed().as_millis()));
-    }
-}
-
-fn chatgpt_ready(hwnd: HWND) -> bool {
-    winlist::window_title(hwnd).is_some_and(|title| title.contains("ChatGPT"))
-}
-
-fn wait_for_chatgpt_title(hwnd: HWND, deadline: Instant) -> bool {
-    poll_until(deadline, 50, || {
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            Some(false)
-        } else {
-            chatgpt_ready(hwnd).then_some(true)
-        }
-    }) == Some(true)
-}
-
-fn show_chatgpt(owner: HWND, hwnd: HWND, text: String, auto_send: bool) {
-    unlock_chatgpt_foreground();
-    let state = if chatgpt_ready(hwnd) { "ready" } else { "loading" };
-    let shown = Instant::now();
-    move_back_on_screen(hwnd);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        set_foreground(hwnd);
-    }
-    log(&format!("chatgpt: showing the preloaded window ({state})"));
-    let (owner, hwnd) = (owner.0 as isize, hwnd.0 as isize);
-    std::thread::spawn(move || {
-        let (owner, hwnd) = (HWND(owner as *mut _), HWND(hwnd as *mut _));
-        if let Err(why) = paste_into_chatgpt(owner, hwnd, shown, &text, auto_send) {
-            let _clipboard = CHATGPT_CLIPBOARD.lock().unwrap();
-            if let Err(e) = clipboard::set_text(owner, &clipboard_question(&text)) {
-                log(&format!("chatgpt: could not paste ({why}), could not copy the question: {e}"));
-            } else {
-                log(&format!("chatgpt: could not paste ({why}), the question is on the clipboard"));
-            }
-        }
-    });
-}
-
-fn clipboard_question(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
-}
-
-fn chatgpt_input(uia: &IUIAutomation, hwnd: HWND) -> Option<IUIAutomationElement> {
-    const IDS: [&str; 3] = ["prompt-textarea", "mobile-composer-prompt", "pending-home-input"];
-    unsafe {
-        let root = uia.ElementFromHandle(hwnd).ok()?;
-        let document = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0)).ok()?;
-        let page = root.FindFirst(TreeScope_Descendants, &document).ok()?;
-        let edit = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0)).ok()?;
-        let edits = page.FindAll(TreeScope_Descendants, &edit).ok()?;
-        for i in 0..edits.Length().ok()? {
-            let Ok(input) = edits.GetElement(i) else { continue };
-            if input.CurrentAutomationId().is_ok_and(|id| IDS.contains(&id.to_string().as_str())) {
-                return Some(input);
-            }
-        }
-        edits.GetElement(0).ok()
-    }
-}
-
-fn chatgpt_input_text(input: &IUIAutomationElement) -> Option<String> {
-    unsafe {
-        if let Ok(value) = input.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-            if let Ok(text) = value.CurrentValue() {
-                return Some(text.to_string());
-            }
-        }
-        if let Ok(text) = input.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
-            if let Ok(text) = text.DocumentRange().and_then(|range| range.GetText(-1)) {
-                return Some(text.to_string());
-            }
-        }
-        input.CurrentName().ok().map(|name| name.to_string())
-    }
-}
-
-fn press_chatgpt_keys(keys: &[VIRTUAL_KEY]) -> bool {
-    let inputs: Vec<_> = keys
-        .iter()
-        .map(|&vk| (vk, false))
-        .chain(keys.iter().rev().map(|&vk| (vk, true)))
-        .map(|(vk, up)| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
-                ..Default::default()
-            } },
-        })
-        .collect();
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
-}
-
-fn paste_into_chatgpt(owner: HWND, hwnd: HWND, shown: Instant, text: &str, auto_send: bool) -> Result<(), String> {
-    if !wait_for_chatgpt_title(hwnd, shown + CHATGPT_TITLE_WAIT) {
-        return Err("no ChatGPT title".into());
-    }
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|_| "could not initialize UI Automation")?;
-    }
-    let result = (|| {
-        let uia: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|_| "could not create UI Automation")?;
-        let input = poll_until(Instant::now() + Duration::from_secs(10), 100, || chatgpt_input(&uia, hwnd))
-            .ok_or("no input box")?;
-        let paste_guard = CHATGPT_CLIPBOARD.lock().unwrap();
-        poll_until(Instant::now() + Duration::from_secs(1), 10, || (!selection::modifiers_held()).then_some(()))
-            .ok_or("modifier key still held")?;
-        if unsafe { GetForegroundWindow() } != hwnd {
-            return Err("ChatGPT is not in front".into());
-        }
-        unsafe { input.SetFocus() }.map_err(|_| "could not focus the input box")?;
-        let before = chatgpt_input_text(&input);
-        let clipboard_text = clipboard_question(text);
-        let (previous, written) = clipboard::set_text_for_paste(owner, &clipboard_text)?;
-        if unsafe { GetForegroundWindow() } != hwnd {
-            return Err("ChatGPT is not in front".into());
-        }
-        if !press_chatgpt_keys(&[VK_CONTROL, VK_V]) {
-            return Err("could not send Ctrl+V".into());
-        }
-        let n = text.chars().count();
-        log(&format!("chatgpt: pasted {n} chars after {} ms", shown.elapsed().as_millis()));
-        let read = || chatgpt_input_text(&input).or_else(|| chatgpt_input(&uia, hwnd).and_then(|input| chatgpt_input_text(&input)));
-        // Ctrl+Vを送ったあと, ブラウザーがクリップボードを読んで欄が変わるまで待つ
-        let _ = poll_until(Instant::now() + Duration::from_secs(1), 50, || {
-            read().filter(|actual| Some(actual) != before.as_ref())
-        });
-        let mut read_chars = 0;
-        let matched = poll_until(Instant::now() + Duration::from_secs(2), 100, || {
-            let actual = read()?;
-            read_chars = actual.chars().count();
-            input_matches_question(&actual, text).then_some(())
-        });
-        if matched.is_none() {
-            let _ = clipboard::set_text(owner, &clipboard_text);
-            drop(paste_guard);
-            log(&format!("chatgpt: the input box does not match ({read_chars} chars), not sending"));
-            return Ok(());
-        }
-        clipboard::restore_text_after_paste(owner, previous.as_deref(), &clipboard_text, written);
-        drop(paste_guard);
-        log(&format!("chatgpt: the input box has the question ({n} chars)"));
-        if !auto_send {
-            log("chatgpt: paste only (auto_send is off)");
-            return Ok(());
-        }
-        if unsafe { GetForegroundWindow() } != hwnd {
-            log("chatgpt: not sending, ChatGPT is not in front");
-            return Ok(());
-        }
-        if selection::modifiers_held() {
-            log("chatgpt: not sending, modifier key still held");
-            return Ok(());
-        }
-        if press_chatgpt_keys(&[windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN]) {
-            log("chatgpt: sent Enter");
-            let empty = poll_until(Instant::now() + Duration::from_secs(3), 100, || {
-                read().filter(|s| normalize_input(s).is_empty())
-            });
-            if empty.is_some() {
-                log("chatgpt: sent (the input box is empty)");
-                return Ok(());
-            }
-        }
-        log("chatgpt: could not confirm sending");
-        Ok(())
-    })();
-    unsafe { CoUninitialize() };
-    result
 }
 
 /// クリップボードの文字(なければ, 文字でなければNone)

@@ -1,6 +1,5 @@
 //! 長い質問を書く窓(K22)の書きかけと, 送った文の履歴. `%APPDATA%\Hikidashi\compose.json`に置く.
 
-use crate::{chatgpt::question_url, config::ChatGpt};
 use serde::{Deserialize, Serialize};
 
 /// 送った文を覚える数
@@ -85,16 +84,9 @@ pub fn question_text(text: &str) -> String {
 }
 
 /// 書く窓の下の帯に出す文字数と, URLに収まらないときの案内
-pub fn status_text(text: &str, chatgpt: &ChatGpt, preloads: bool) -> String {
+pub fn status_text(text: &str) -> String {
     let n = text.chars().filter(|&c| c != '\r').count();
-    let mut status = format!("{n} chars");
-    if chatgpt.mode == "url" && !preloads {
-        let q = question_text(text);
-        if !q.is_empty() && question_url(&chatgpt.url, &q).is_none() {
-            status.push_str(" · Too long for a link. Enter copies it and opens ChatGPT");
-        }
-    }
-    status
+    format!("{n} chars")
 }
 
 /// `Ctrl+↑`/`Ctrl+↓`で送った文を呼び出す. 呼び出す前の書きかけは覚えておき, 戻ったら出す
@@ -183,20 +175,9 @@ mod tests {
     }
 
     #[test]
-    fn status_text_warns_only_when_the_question_url_is_too_long() {
-        let mut chatgpt = ChatGpt::default();
-        assert_eq!(status_text("猫\r犬", &chatgpt, false), "2 chars");
-
-        chatgpt.url = format!("https://chatgpt.com/{}?q={{q}}", "a".repeat(12_000 - "https://chatgpt.com/?q=".len() - 21));
-        assert_eq!(status_text("猫\r犬\r", &chatgpt, false), "2 chars");
-        assert_eq!(
-            status_text("猫\r犬a", &chatgpt, false),
-            "3 chars · Too long for a link. Enter copies it and opens ChatGPT"
-        );
-        assert_eq!(status_text("猫\r犬a", &chatgpt, true), "3 chars");
-
-        chatgpt.mode = "clipboard".into();
-        assert_eq!(status_text("猫\r犬a", &chatgpt, false), "3 chars");
+    fn status_text_counts_characters_without_carriage_returns() {
+        assert_eq!(status_text("猫\r犬"), "2 chars");
+        assert_eq!(status_text("猫\r犬\r"), "2 chars");
     }
 
     #[test]
