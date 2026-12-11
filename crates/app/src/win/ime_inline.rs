@@ -168,10 +168,11 @@ pub fn paint(hwnd: HWND) {
         let _ = LineTo(hdc, x0 + w, uy);
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(pen.into());
+        // カーソルの位置は, 字の幅を測れる間(DCを返す前)に決める
+        let cx = x0 + extent(&comp[..cursor.min(comp.len())]);
         SelectObject(hdc, old);
         ReleaseDC(Some(hwnd), hdc);
         // カーソルを変換中の文字の中の位置へ動かし, 候補の一覧をその下に出す
-        let cx = x0 + extent(&comp[..cursor.min(comp.len())]);
         let moved = SetCaretPos(cx, y).is_ok();
         log_once(&format!("ime: drawn at x {x0}, caret {cursor}/{} at x {cx} (moved {moved})", comp.len()));
         let _ = ShowCaret(Some(hwnd));
