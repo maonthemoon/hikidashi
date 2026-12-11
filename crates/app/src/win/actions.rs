@@ -1,6 +1,6 @@
 //! 開く, コピー, kill などの実際の操作.
 
-use super::{clipboard, winlist};
+use super::{clipboard, dark, winlist};
 use super::storage::{env, expand, log};
 use super::util::{wide, WStr};
 use hikidashi_core::builtin::SysAction;
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, HRESULT, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND, LPARAM, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM, S_FALSE, S_OK};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND, LPARAM, RECT, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM, S_FALSE, S_OK};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -27,6 +27,7 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 use windows::Win32::UI::Shell::{AssocQueryStringW, SHEmptyRecycleBinW, ShellExecuteW, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, SHERB_NOCONFIRMATION, SHERB_NOSOUND};
 use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetAncestor, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, GA_ROOT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     IsIconic, LockSetForegroundWindow, PostMessageW, SetForegroundWindow, ShowWindow, LSFW_LOCK, LSFW_UNLOCK, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
 };
 
@@ -310,6 +311,8 @@ pub fn ask_chatgpt(owner: HWND, q: &str, cfg: &Config) -> Result<(), String> {
     let text = q.to_owned();
     let auto_send = cfg.chatgpt.auto_send;
     let home = cfg.chatgpt.home.clone();
+    // 実行した画面(Hikidashiが出ていた画面)の作業領域. ChatGPTのウィンドウをそこで最大化する
+    let area = work_area_of(owner);
     let owner = owner.0 as isize;
     // 起動したブラウザーのウィンドウは出すが, 前には出さない(使っているアプリの邪魔をしない. K121の1)
     CHATGPT_FOREGROUND_LOCKED.store(true, Ordering::SeqCst);
@@ -317,7 +320,7 @@ pub fn ask_chatgpt(owner: HWND, q: &str, cfg: &Config) -> Result<(), String> {
     std::thread::spawn(move || {
         let owner = HWND(owner as *mut _);
         let started = Instant::now();
-        let result = send_to_chatgpt(&target, &home, &text, auto_send, started);
+        let result = send_to_chatgpt(&target, &home, &text, auto_send, area, started);
         unlock_chatgpt_foreground();
         if let Err(why) = result {
             let n = text.chars().count();
@@ -427,12 +430,16 @@ fn open_chatgpt_page(target: &ChatGptBrowser, home: &str, started: Instant) -> R
 }
 
 /// 専用のブラウザーのChatGPTのタブに質問を入れて送る. 送れたことを会話の行で確かめる
-fn send_to_chatgpt(target: &ChatGptBrowser, home: &str, text: &str, auto_send: bool, started: Instant) -> Result<(), String> {
+fn send_to_chatgpt(target: &ChatGptBrowser, home: &str, text: &str, auto_send: bool, area: Option<RECT>, started: Instant) -> Result<(), String> {
+    let before = top_windows();
     let (port, page) = open_chatgpt_page(target, home, started)?;
-    // ウィンドウが出たら, ほかのアプリが前に出られるように戻す(ログインの待ちなどで長く止めない)
-    std::thread::sleep(Duration::from_millis(300));
-    unlock_chatgpt_foreground();
     let mut tab = cdp::Session::connect(port, &page, Duration::from_secs(5))?;
+    // 実行した画面で最大化する(前には出さない. 前に出さない止めをかけている間に行う)
+    if let Some(area) = area {
+        maximize_on(&mut tab, target, &before, area);
+    }
+    // ほかのアプリが前に出られるように戻す(ログインの待ちなどで長く止めない)
+    unlock_chatgpt_foreground();
     let result = (|| {
         let ready = poll_until(Instant::now() + CHATGPT_INPUT_WAIT, 100, || tab.eval(&cdp::chatgpt_input_ready()).ok().filter(|v| v == &json!(true)));
         if ready.is_none() {
@@ -472,6 +479,84 @@ fn send_to_chatgpt(target: &ChatGptBrowser, home: &str, text: &str, auto_send: b
     })();
     tab.close();
     result
+}
+
+/// そのウィンドウがある画面の作業領域(タスクバーを除く)
+fn work_area_of(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() }.then_some(mi.rcWork)
+}
+
+/// 今ある一番上のウィンドウ(あとで新しく出たブラウザーのウィンドウを見分ける)
+fn top_windows() -> std::collections::HashSet<isize> {
+    let mut set = std::collections::HashSet::<isize>::new();
+    unsafe extern "system" fn add(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+        unsafe { (&mut *(data.0 as *mut std::collections::HashSet<isize>)).insert(hwnd.0 as isize) };
+        true.into()
+    }
+    let _ = unsafe { EnumWindows(Some(add), LPARAM(&mut set as *mut _ as isize)) };
+    set
+}
+
+/// 新しく出た, 専用のブラウザー(同じexe)の本体のウィンドウ
+fn new_browser_window(before: &std::collections::HashSet<isize>, exe_name: &str) -> Option<HWND> {
+    struct Scan<'a> {
+        before: &'a std::collections::HashSet<isize>,
+        exe: &'a str,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn scan(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+        let st = unsafe { &mut *(data.0 as *mut Scan<'_>) };
+        let ok = unsafe {
+            let mut rc = RECT::default();
+            !st.before.contains(&(hwnd.0 as isize))
+                && IsWindowVisible(hwnd).as_bool()
+                && GetAncestor(hwnd, GA_ROOT) == hwnd
+                && dark::class_name(hwnd) == "Chrome_WidgetWin_1"
+                && GetWindowRect(hwnd, &mut rc).is_ok()
+                && rc.right - rc.left > 400
+                && rc.bottom - rc.top > 300
+                && {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    Path::new(&winlist::process_path(pid)).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(st.exe))
+                }
+        };
+        if ok {
+            st.found = Some(hwnd);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut st = Scan { before, exe: exe_name, found: None };
+    let _ = unsafe { EnumWindows(Some(scan), LPARAM(&mut st as *mut _ as isize)) };
+    st.found
+}
+
+/// ChatGPTのウィンドウを, 実行した画面へ動かして最大化する. うまくいかなくても送るのは続ける
+fn maximize_on(tab: &mut cdp::Session, target: &ChatGptBrowser, before: &std::collections::HashSet<isize>, area: RECT) {
+    let s = Duration::from_secs(5);
+    let Ok(win) = tab.call("Browser.getWindowForTarget", json!({}), s) else {
+        log("chatgpt: could not find the window to maximize");
+        return;
+    };
+    let Some(id) = win.get("windowId").and_then(Value::as_i64) else { return };
+    let state = win.get("bounds").and_then(|b| b.get("windowState")).and_then(Value::as_str).unwrap_or("normal").to_owned();
+    if state != "normal" {
+        let _ = tab.call("Browser.setWindowBounds", json!({ "windowId": id, "bounds": { "windowState": "normal" } }), s);
+    }
+    let exe = target.exe.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
+    match poll_until(Instant::now() + Duration::from_secs(3), 50, || new_browser_window(before, &exe)) {
+        Some(hwnd) => unsafe {
+            let _ = SetWindowPos(hwnd, None, area.left + 40, area.top + 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        },
+        None => log("chatgpt: could not find the new window, maximizing where it is"),
+    }
+    match tab.call("Browser.setWindowBounds", json!({ "windowId": id, "bounds": { "windowState": "maximized" } }), s) {
+        Ok(_) => log(&format!("chatgpt: maximized the window on the display at ({}, {})", area.left, area.top)),
+        Err(e) => log(&format!("chatgpt: could not maximize the window: {e}")),
+    }
 }
 
 fn unlock_chatgpt_foreground() {
