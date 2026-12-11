@@ -172,7 +172,8 @@ pub fn paint(hwnd: HWND) {
         ReleaseDC(Some(hwnd), hdc);
         // カーソルを変換中の文字の中の位置へ動かし, 候補の一覧をその下に出す
         let cx = x0 + extent(&comp[..cursor.min(comp.len())]);
-        let _ = SetCaretPos(cx, y);
+        let moved = SetCaretPos(cx, y).is_ok();
+        log_once(&format!("ime: drawn at x {x0}, caret {cursor}/{} at x {cx} (moved {moved})", comp.len()));
         let _ = ShowCaret(Some(hwnd));
         let ctx = ImmGetContext(hwnd);
         if !ctx.is_invalid() {
